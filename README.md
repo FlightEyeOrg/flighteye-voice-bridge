@@ -27,7 +27,18 @@ Pre-built binaries are published automatically on [GitHub Releases](https://gith
 - **Windows (x64):** `flighteye-voice-bridge.exe`
 - **macOS (Apple Silicon):** `flighteye-voice-bridge-macos-arm64.zip` (`FlightEye Voice Bridge.app`)
 - **macOS (Intel):** `flighteye-voice-bridge-macos-x64.zip` (`FlightEye Voice Bridge.app`)
-  - macOS builds are ad-hoc signed (not Apple notarized), so Gatekeeper will say it cannot verify the app is free of malware. Try opening it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**, or run in Terminal (adjust the path if not in `/Applications`):
+  - macOS builds are ad-hoc signed (not Apple notarized), so Gatekeeper will say it cannot verify the app is free of malware on first launch. To open it:
+    1. Try opening **FlightEye Voice Bridge** once.
+    2. Go to **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to `"FlightEye Voice Bridge" was blocked to protect your Mac.`
+    3. In the confirmation dialog, click **Open Anyway** (not **Move to Bin** or **Done**):
+
+       ![macOS Gatekeeper Open Anyway dialog](assets/macos-gatekeeper-open-anyway.jpg)
+
+    4. Confirm with **Touch ID** or enter your administrator password (**Use Password...**):
+
+       ![macOS Privacy & Security Touch ID or password prompt](assets/macos-gatekeeper-auth.jpg)
+
+  - This only has to be done once. Alternatively, you can skip these prompts by removing the quarantine attribute in Terminal (adjust the path if not in `/Applications`):
     ```sh
     xattr -dr com.apple.quarantine "/Applications/FlightEye Voice Bridge.app"
     ```
