@@ -2,13 +2,34 @@ use crate::config::config_path;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 pub const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/flighteye.ico");
+pub const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/flighteye.png");
+#[cfg(windows)]
 pub const SHORTCUT_NAME: &str = "FlightEye Voice Bridge.lnk";
 
 #[cfg(windows)]
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 #[cfg(windows)]
 const RUN_VALUE_NAME: &str = "FlightEyeVoiceBridge";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LAUNCH_AGENT_LABEL: &str = "org.flighteye.voicebridge";
+#[cfg(target_os = "macos")]
+const MACOS_DESKTOP_SHORTCUT_NAME: &str = "FlightEye Voice Bridge.app";
+
+#[cfg(target_os = "linux")]
+const LINUX_DESKTOP_ENTRY_NAME: &str = "flighteye-voice-bridge.desktop";
+
+pub fn auto_start_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Open at login on macOS"
+    } else if cfg!(target_os = "linux") {
+        "Start automatically at login"
+    } else {
+        "Start automatically with Windows"
+    }
+}
 
 pub fn build_command_value(exe_path: &Path, arg: &str) -> String {
     format!("\"{}\" {}", exe_path.display(), arg)
@@ -25,6 +46,7 @@ where
     })
 }
 
+#[cfg(windows)]
 pub fn ensure_icon_file() -> Option<PathBuf> {
     let dir = config_path()?.parent()?.to_path_buf();
     fs::create_dir_all(&dir).ok()?;
@@ -37,6 +59,127 @@ pub fn ensure_icon_file() -> Option<PathBuf> {
         fs::write(&icon_path, APP_ICON_BYTES).ok()?;
     }
     Some(icon_path)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_png_icon_file() -> Option<PathBuf> {
+    let dir = config_path()?.parent()?.to_path_buf();
+    fs::create_dir_all(&dir).ok()?;
+    let icon_path = dir.join("flighteye.png");
+    let needs_write = match fs::read(&icon_path) {
+        Ok(existing) => existing != APP_ICON_PNG_BYTES,
+        Err(_) => true,
+    };
+    if needs_write {
+        fs::write(&icon_path, APP_ICON_PNG_BYTES).ok()?;
+    }
+    Some(icon_path)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    for ancestor in exe_path.ancestors() {
+        if ancestor.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
+    let exe = escape_xml(&exe_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{MACOS_LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>--autostart</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn escape_desktop_exec_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_desktop_entry(exe_path: &Path, icon_path: Option<&Path>, autostart: bool) -> String {
+    let exe_quoted = escape_desktop_exec_arg(&exe_path.to_string_lossy());
+    let exec_line = if autostart {
+        format!("{exe_quoted} --autostart")
+    } else {
+        exe_quoted
+    };
+    let icon_line = icon_path
+        .map(|p| format!("Icon={}\n", p.to_string_lossy()))
+        .unwrap_or_default();
+    let autostart_line = if autostart {
+        "X-GNOME-Autostart-enabled=true\n"
+    } else {
+        ""
+    };
+    format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=FlightEye Voice Bridge\nComment=Local Discord RPC tray bridge for ScopeEye\nExec={exec_line}\n{icon_line}Terminal=false\nCategories=Utility;Network;\nStartupNotify=false\n{autostart_line}"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xdg_desktop_dir(content: &str, home: &Path) -> Option<PathBuf> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("XDG_DESKTOP_DIR=") else {
+            continue;
+        };
+        let unquoted = rest.trim().trim_matches('"');
+        if unquoted.is_empty() {
+            return None;
+        }
+        if let Some(sub) = unquoted.strip_prefix("$HOME/") {
+            return Some(home.join(sub));
+        }
+        if unquoted == "$HOME" {
+            return Some(home.to_path_buf());
+        }
+        return Some(PathBuf::from(unquoted));
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -158,9 +301,207 @@ pub fn is_auto_start_enabled() -> bool {
     reg_value_exists(RUN_KEY_PATH, RUN_VALUE_NAME)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn macos_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Option<PathBuf> {
+    Some(
+        macos_home_dir()?
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub fn is_auto_start_enabled() -> bool {
-    false
+    macos_launch_agent_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    let path = macos_launch_agent_path()
+        .ok_or_else(|| "Unable to determine LaunchAgents directory".to_string())?;
+    if enabled {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create LaunchAgents dir failed: {e}"))?;
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let plist = build_macos_launch_agent_plist(&exe);
+        fs::write(&path, plist).map_err(|e| format!("Write LaunchAgent failed: {e}"))
+    } else if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Remove LaunchAgent failed: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_desktop_shortcut_path() -> Option<PathBuf> {
+    Some(macos_home_dir()?.join("Desktop").join(MACOS_DESKTOP_SHORTCUT_NAME))
+}
+
+#[cfg(target_os = "macos")]
+pub fn desktop_shortcut_exists() -> bool {
+    macos_desktop_shortcut_path()
+        .map(|p| fs::symlink_metadata(p).is_ok())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn remove_macos_shortcut(path: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        fs::remove_file(path).map_err(|e| format!("Remove Desktop shortcut failed: {e}"))
+    } else {
+        fs::remove_dir_all(path).map_err(|e| format!("Remove Desktop shortcut app failed: {e}"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_desktop_shortcut(enabled: bool) -> Result<(), String> {
+    let path = macos_desktop_shortcut_path()
+        .ok_or_else(|| "Unable to determine Desktop directory".to_string())?;
+    if !enabled {
+        return remove_macos_shortcut(&path);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Create Desktop dir failed: {e}"))?;
+    }
+    remove_macos_shortcut(&path)?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    if let Some(bundle) = resolve_macos_app_bundle(&exe) {
+        std::os::unix::fs::symlink(&bundle, &path)
+            .map_err(|e| format!("Create Desktop app alias failed: {e}"))
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        let contents = path.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        fs::create_dir_all(&macos_dir).map_err(|e| format!("Create app wrapper failed: {e}"))?;
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>launcher</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.flighteye.voicebridge.shortcut</string>
+  <key>CFBundleName</key>
+  <string>FlightEye Voice Bridge</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+"#;
+        fs::write(contents.join("Info.plist"), plist)
+            .map_err(|e| format!("Write wrapper Info.plist failed: {e}"))?;
+        let escaped_exe = exe.to_string_lossy().replace('\'', "'\\''");
+        let script = format!("#!/bin/sh\nexec '{escaped_exe}' \"$@\"\n");
+        let launcher = macos_dir.join("launcher");
+        fs::write(&launcher, script).map_err(|e| format!("Write wrapper launcher failed: {e}"))?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod wrapper launcher failed: {e}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(linux_home_dir()?.join(".config")))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_path() -> Option<PathBuf> {
+    Some(
+        linux_config_dir()?
+            .join("autostart")
+            .join(LINUX_DESKTOP_ENTRY_NAME),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_desktop_dir() -> Option<PathBuf> {
+    let home = linux_home_dir()?;
+    if let Some(cfg_dir) = linux_config_dir() {
+        let user_dirs = cfg_dir.join("user-dirs.dirs");
+        if let Ok(content) = fs::read_to_string(user_dirs) {
+            if let Some(dir) = parse_xdg_desktop_dir(&content, &home) {
+                return Some(dir);
+            }
+        }
+    }
+    Some(home.join("Desktop"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_auto_start_enabled() -> bool {
+    linux_autostart_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    let path = linux_autostart_path()
+        .ok_or_else(|| "Unable to determine autostart directory".to_string())?;
+    if enabled {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Create autostart dir failed: {e}"))?;
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let icon = ensure_png_icon_file();
+        let entry = build_linux_desktop_entry(&exe, icon.as_deref(), true);
+        fs::write(&path, entry).map_err(|e| format!("Write autostart entry failed: {e}"))
+    } else if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Remove autostart entry failed: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn desktop_shortcut_exists() -> bool {
+    resolve_linux_desktop_dir()
+        .map(|dir| dir.join(LINUX_DESKTOP_ENTRY_NAME).exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_desktop_shortcut(enabled: bool) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let desktop_dir = resolve_linux_desktop_dir()
+        .ok_or_else(|| "Unable to determine Desktop directory".to_string())?;
+    let path = desktop_dir.join(LINUX_DESKTOP_ENTRY_NAME);
+    if enabled {
+        fs::create_dir_all(&desktop_dir).map_err(|e| format!("Create Desktop dir failed: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let icon = ensure_png_icon_file();
+        let entry = build_linux_desktop_entry(&exe, icon.as_deref(), false);
+        fs::write(&path, entry).map_err(|e| format!("Write Desktop shortcut failed: {e}"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod Desktop shortcut failed: {e}"))
+    } else if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("Remove Desktop shortcut failed: {e}"))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -172,11 +513,6 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     } else {
         delete_reg_value(RUN_KEY_PATH, RUN_VALUE_NAME)
     }
-}
-
-#[cfg(not(windows))]
-pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -206,11 +542,6 @@ pub fn desktop_shortcut_exists() -> bool {
     resolve_desktop_dir()
         .map(|dir| dir.join(SHORTCUT_NAME).exists())
         .unwrap_or(false)
-}
-
-#[cfg(not(windows))]
-pub fn desktop_shortcut_exists() -> bool {
-    false
 }
 
 #[cfg(windows)]
@@ -270,7 +601,22 @@ if ($env:FE_ACTION -eq 'create') {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn is_auto_start_enabled() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn desktop_shortcut_exists() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn set_desktop_shortcut(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
@@ -292,5 +638,56 @@ mod tests {
         assert!(should_skip_splash(["--AUTOSTART"]));
         assert!(!should_skip_splash(Vec::<String>::new()));
         assert!(!should_skip_splash(["--verbose"]));
+    }
+
+    #[test]
+    fn builds_valid_macos_plist_with_xml_escaping() {
+        let plist = build_macos_launch_agent_plist(Path::new("/Applications/FlightEye & Co.app/Contents/MacOS/flighteye-voice-bridge"));
+        assert!(plist.contains("<string>org.flighteye.voicebridge</string>"));
+        assert!(plist.contains("FlightEye &amp; Co.app"));
+        assert!(plist.contains("<string>--autostart</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_path() {
+        let exe = Path::new("/Applications/FlightEye Voice Bridge.app/Contents/MacOS/flighteye-voice-bridge");
+        assert_eq!(
+            resolve_macos_app_bundle(exe),
+            Some(PathBuf::from("/Applications/FlightEye Voice Bridge.app"))
+        );
+        assert_eq!(resolve_macos_app_bundle(Path::new("/usr/local/bin/flighteye-voice-bridge")), None);
+    }
+
+    #[test]
+    fn builds_linux_desktop_entry_for_autostart_and_shortcut() {
+        let autostart = build_linux_desktop_entry(
+            Path::new("/opt/flight eye/flighteye-voice-bridge"),
+            Some(Path::new("/home/u/.config/flighteye.png")),
+            true,
+        );
+        assert!(autostart.contains("Exec=\"/opt/flight eye/flighteye-voice-bridge\" --autostart\n"));
+        assert!(autostart.contains("Icon=/home/u/.config/flighteye.png\n"));
+        assert!(autostart.contains("X-GNOME-Autostart-enabled=true\n"));
+
+        let shortcut = build_linux_desktop_entry(Path::new("/opt/bin/bridge"), None, false);
+        assert!(shortcut.contains("Exec=\"/opt/bin/bridge\"\n"));
+        assert!(!shortcut.contains("X-GNOME-Autostart-enabled"));
+    }
+
+    #[test]
+    fn parses_xdg_user_dirs_desktop() {
+        let home = Path::new("/home/pilot");
+        let sample = "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"$HOME/Escritorio\"\n";
+        assert_eq!(parse_xdg_desktop_dir(sample, home), Some(PathBuf::from("/home/pilot/Escritorio")));
+        let abs = "XDG_DESKTOP_DIR=\"/mnt/desktop\"\n";
+        assert_eq!(parse_xdg_desktop_dir(abs, home), Some(PathBuf::from("/mnt/desktop")));
+    }
+
+    #[test]
+    fn icon_png_and_autostart_label_are_present() {
+        assert!(!APP_ICON_PNG_BYTES.is_empty());
+        assert!(!auto_start_label().is_empty());
+        let _ = ensure_png_icon_file;
     }
 }

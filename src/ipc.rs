@@ -93,12 +93,24 @@ pub async fn connect_discord_ipc() -> Result<IpcStream, String> {
     for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
         if let Ok(val) = env::var(key) {
             let p = PathBuf::from(val);
-            roots.push(p.clone());
-            roots.push(p.join("app/com.discordapp.Discord"));
-            roots.push(p.join("snap.discord"));
+            for candidate in [
+                p.clone(),
+                p.join("app/com.discordapp.Discord"),
+                p.join("app/com.discordapp.DiscordCanary"),
+                p.join("app/com.discordapp.DiscordPTB"),
+                p.join("app/dev.vencord.Vesktop"),
+                p.join("snap.discord"),
+            ] {
+                if !roots.contains(&candidate) {
+                    roots.push(candidate);
+                }
+            }
         }
     }
-    roots.push(PathBuf::from("/tmp"));
+    let tmp = PathBuf::from("/tmp");
+    if !roots.contains(&tmp) {
+        roots.push(tmp);
+    }
 
     let mut last_err = String::from("No Discord IPC socket found");
     for root in roots {

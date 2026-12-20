@@ -15,12 +15,14 @@ use rpc_events::{BridgeEvent, PresenceState};
 use serde::Deserialize;
 use std::sync::{Arc, RwLock};
 use system::{
-    desktop_shortcut_exists, is_auto_start_enabled, set_auto_start, set_desktop_shortcut,
-    should_skip_splash, APP_ICON_BYTES,
+    auto_start_label, desktop_shortcut_exists, is_auto_start_enabled, set_auto_start,
+    set_desktop_shortcut, should_skip_splash, APP_ICON_PNG_BYTES,
 };
 use tao::dpi::LogicalSize;
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+#[cfg(target_os = "macos")]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
@@ -314,7 +316,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
 <div class="shell" id="shell">
   <div class="header" id="dragHeader">
     <div class="brand">
-      <img class="logo" src="/icon.ico" alt="">
+      <img class="logo" src="/icon.png" alt="">
       <div>
         <div class="title">FlightEye Voice Bridge</div>
         <div class="subtitle">Quick setup</div>
@@ -325,7 +327,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
   <div class="body">
     <div class="option" id="optAuto" role="switch" tabindex="0">
       <div class="opt-copy">
-        <div class="opt-title">Start automatically with Windows</div>
+        <div class="opt-title">__AUTO_START_LABEL__</div>
         <div class="opt-desc">Runs quietly in the tray so it's ready for flighteye.org</div>
       </div>
       <div class="switch"></div>
@@ -527,18 +529,19 @@ fn start_local_ui_server() -> Option<String> {
                 };
                 let _ = stream.write_all(header.as_bytes());
                 let _ = stream.write_all(slice);
-            } else if path.starts_with("/icon.ico") {
+            } else if path.starts_with("/icon.png") {
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/x-icon\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    APP_ICON_BYTES.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    APP_ICON_PNG_BYTES.len()
                 );
                 let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(APP_ICON_BYTES);
+                let _ = stream.write_all(APP_ICON_PNG_BYTES);
             } else if path.starts_with("/setup") {
                 let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
                 let auto_start = query.split('&').any(|kv| kv == "auto=1");
                 let desktop_shortcut = query.split('&').any(|kv| kv == "shortcut=1");
                 let html = SETUP_HTML
+                    .replace("__AUTO_START_LABEL__", auto_start_label())
                     .replace("__AUTO_START__", if auto_start { "true" } else { "false" })
                     .replace(
                         "__DESKTOP_SHORTCUT__",
@@ -568,6 +571,7 @@ fn start_local_ui_server() -> Option<String> {
 
 enum AppEvent {
     Tray(TrayState),
+    Menu(MenuEvent),
     PreloadSetup,
     SplashDone,
     PrefsStateReady {
@@ -800,7 +804,38 @@ fn acquire_single_instance_lock() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn acquire_single_instance_lock() -> bool {
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
+    let lock_path = config::config_path()
+        .and_then(|p| {
+            p.parent().map(|dir| {
+                let _ = std::fs::create_dir_all(dir);
+                dir.join("bridge.lock")
+            })
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("flighteye-voice-bridge.lock"));
+
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return true;
+    };
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return false;
+    }
+    std::mem::forget(file);
+    true
+}
+
+#[cfg(not(any(windows, unix)))]
 fn acquire_single_instance_lock() -> bool {
     true
 }
@@ -888,9 +923,18 @@ fn main() {
         });
     });
 
+    #[cfg(target_os = "macos")]
+    let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    #[cfg(not(target_os = "macos"))]
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
     let app_proxy = event_loop.create_proxy();
+    let menu_proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(move |evt| {
+        let _ = menu_proxy.send_event(AppEvent::Menu(evt));
+    }));
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -954,10 +998,8 @@ fn main() {
         .build()
         .expect("tray icon");
 
-    let menu_rx = MenuEvent::receiver();
-
     event_loop.run(move |event, event_loop_target, control_flow| {
-        *control_flow = ControlFlow::Poll;
+        *control_flow = ControlFlow::Wait;
 
         if let Event::UserEvent(app_evt) = event {
             match app_evt {
@@ -970,6 +1012,39 @@ fn main() {
                     status_item.set_text(label);
                     let _ = tray_icon.set_icon(Some(make_status_icon(st)));
                     let _ = tray_icon.set_tooltip(Some(format!("FlightEye Voice Bridge — {label}")));
+                }
+                AppEvent::Menu(menu_evt) => {
+                    if menu_evt.id == copy_code_item.id() {
+                        let code = shared.pairing_code.read().unwrap().clone();
+                        copy_text(&code);
+                    } else if menu_evt.id == reset_code_item.id() {
+                        let new_code = generate_pairing_code();
+                        *shared.pairing_code.write().unwrap() = new_code.clone();
+                        {
+                            let mut c = cfg.write().unwrap();
+                            c.pairing_code = new_code.clone();
+                            let _ = save_config(&c);
+                        }
+                        code_item.set_text(format!("Pairing Code: {new_code}"));
+                        copy_text(&new_code);
+                    } else if menu_evt.id == auth_item.id() {
+                        let _ = cmd_tx.try_send(WorkerCommand::Authorize);
+                    } else if menu_evt.id == reset_creds_item.id() {
+                        let _ = cmd_tx.try_send(WorkerCommand::ResetCredentials);
+                    } else if menu_evt.id == open_portal_item.id() {
+                        let _ = open::that(DEV_PORTAL_URL);
+                    } else if menu_evt.id == open_scope_item.id() {
+                        let _ = open::that(SCOPEYE_URL);
+                    } else if menu_evt.id == startup_prefs_item.id() {
+                        if let Some(win) = setup_window.as_ref() {
+                            win.set_focus();
+                        } else if !prefs_requested {
+                            prefs_requested = true;
+                            spawn_load_prefs_state(app_proxy.clone(), true);
+                        }
+                    } else if menu_evt.id == quit_item.id() {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
                 AppEvent::PreloadSetup => {
                     let completed = cfg.read().unwrap().startup_prompt_completed;
@@ -1124,40 +1199,6 @@ fn main() {
                         let _ = win.drag_window();
                     }
                 }
-            }
-        }
-
-        while let Ok(menu_evt) = menu_rx.try_recv() {
-            if menu_evt.id == copy_code_item.id() {
-                let code = shared.pairing_code.read().unwrap().clone();
-                copy_text(&code);
-            } else if menu_evt.id == reset_code_item.id() {
-                let new_code = generate_pairing_code();
-                *shared.pairing_code.write().unwrap() = new_code.clone();
-                {
-                    let mut c = cfg.write().unwrap();
-                    c.pairing_code = new_code.clone();
-                    let _ = save_config(&c);
-                }
-                code_item.set_text(format!("Pairing Code: {new_code}"));
-                copy_text(&new_code);
-            } else if menu_evt.id == auth_item.id() {
-                let _ = cmd_tx.try_send(WorkerCommand::Authorize);
-            } else if menu_evt.id == reset_creds_item.id() {
-                let _ = cmd_tx.try_send(WorkerCommand::ResetCredentials);
-            } else if menu_evt.id == open_portal_item.id() {
-                let _ = open::that(DEV_PORTAL_URL);
-            } else if menu_evt.id == open_scope_item.id() {
-                let _ = open::that(SCOPEYE_URL);
-            } else if menu_evt.id == startup_prefs_item.id() {
-                if let Some(win) = setup_window.as_ref() {
-                    win.set_focus();
-                } else if !prefs_requested {
-                    prefs_requested = true;
-                    spawn_load_prefs_state(app_proxy.clone(), true);
-                }
-            } else if menu_evt.id == quit_item.id() {
-                *control_flow = ControlFlow::Exit;
             }
         }
     });

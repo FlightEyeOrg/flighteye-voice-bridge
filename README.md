@@ -20,7 +20,22 @@ Open-source local tray companion that connects **your own** personal Discord Dev
    Click **Save Changes**.
 4. Open **FlightEye Voice Bridge**, copy the 6-digit pairing code from the tray menu, paste your **Client ID** + pairing code in ScopeEye Beta's **Voice** modal, and click **Authorize** inside Discord Desktop.
 
+## Downloads
+
+Pre-built binaries are published automatically on [GitHub Releases](https://github.com/FlightEyeOrg/flighteye-voice-bridge/releases/latest):
+
+- **Windows (x64):** `flighteye-voice-bridge.exe`
+- **macOS (Apple Silicon):** `flighteye-voice-bridge-macos-arm64.zip` (`FlightEye Voice Bridge.app` — ad-hoc signed; right-click → **Open** or remove quarantine with `xattr -dr com.apple.quarantine "FlightEye Voice Bridge.app"` on first launch)
+- **macOS (Intel):** `flighteye-voice-bridge-macos-x64.zip`
+- **Linux (x64):** `flighteye-voice-bridge-linux-x64.tar.gz` (requires WebKitGTK 4.1, GTK 3, AppIndicator3, and a Secret Service keyring such as GNOME Keyring or KWallet)
+
 ## Build From Source
+
+Linux system packages (Debian/Ubuntu):
+
+```sh
+sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev libssl-dev pkg-config libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+```
 
 ```sh
 cargo test

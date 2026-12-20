@@ -674,6 +674,7 @@ dependencies = [
  "directories",
  "futures-util",
  "keyring",
+ "libc",
  "open",
  "rand 0.8.8",
  "reqwest",
