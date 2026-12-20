@@ -19,7 +19,7 @@ use system::{
     set_desktop_shortcut, should_skip_splash, APP_ICON_PNG_BYTES,
 };
 use tao::dpi::LogicalSize;
-use tao::event::Event;
+use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 #[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
@@ -28,7 +28,7 @@ use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
 use tokio::sync::{broadcast, mpsc, watch};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use worker::{run_worker, TrayState};
 use wry::{WebView, WebViewBuilder};
 
@@ -469,101 +469,119 @@ enum PopupIpcMessage {
     DismissPrefs,
 }
 
-fn start_local_ui_server() -> Option<String> {
+fn handle_ui_connection(mut stream: std::net::TcpStream) {
     use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut req_buf = [0u8; 4096];
+    let Ok(n) = stream.read(&mut req_buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&req_buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let path = parts.next().unwrap_or("/");
+    if path.starts_with("/banner.mp4") {
+        let total = SPLASH_MP4.len();
+        let mut start = 0usize;
+        let mut end = total.saturating_sub(1);
+        let mut is_partial = false;
+        for line in req.lines() {
+            if let Some(rest) = line
+                .strip_prefix("Range: bytes=")
+                .or_else(|| line.strip_prefix("range: bytes="))
+            {
+                let range = rest.trim();
+                if let Some((s_str, e_str)) = range.split_once('-') {
+                    if let Ok(s) = s_str.trim().parse::<usize>() {
+                        start = s.min(total.saturating_sub(1));
+                        is_partial = true;
+                    }
+                    if let Ok(e) = e_str.trim().parse::<usize>() {
+                        end = e.min(total.saturating_sub(1));
+                    }
+                }
+            }
+        }
+        if start > end {
+            start = 0;
+            end = total.saturating_sub(1);
+            is_partial = false;
+        }
+        let slice = &SPLASH_MP4[start..=end];
+        let header = if is_partial {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            )
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            )
+        };
+        let _ = stream.write_all(header.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(slice);
+        }
+    } else if path.starts_with("/icon.png") {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            APP_ICON_PNG_BYTES.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(APP_ICON_PNG_BYTES);
+        }
+    } else if path.starts_with("/setup") {
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let auto_start = query.split('&').any(|kv| kv == "auto=1");
+        let desktop_shortcut = query.split('&').any(|kv| kv == "shortcut=1");
+        let html = SETUP_HTML
+            .replace("__AUTO_START_LABEL__", auto_start_label())
+            .replace("__AUTO_START__", if auto_start { "true" } else { "false" })
+            .replace(
+                "__DESKTOP_SHORTCUT__",
+                if desktop_shortcut { "true" } else { "false" },
+            );
+        let body = html.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(body);
+        }
+    } else {
+        let body = SPLASH_HTML.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(body);
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn start_local_ui_server() -> Option<String> {
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut req_buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut req_buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            if path.starts_with("/banner.mp4") {
-                let total = SPLASH_MP4.len();
-                let mut start = 0usize;
-                let mut end = total.saturating_sub(1);
-                let mut is_partial = false;
-                for line in req.lines() {
-                    if let Some(rest) = line
-                        .strip_prefix("Range: bytes=")
-                        .or_else(|| line.strip_prefix("range: bytes="))
-                    {
-                        let range = rest.trim();
-                        if let Some((s_str, e_str)) = range.split_once('-') {
-                            if let Ok(s) = s_str.trim().parse::<usize>() {
-                                start = s.min(total.saturating_sub(1));
-                                is_partial = true;
-                            }
-                            if let Ok(e) = e_str.trim().parse::<usize>() {
-                                end = e.min(total.saturating_sub(1));
-                            }
-                        }
-                    }
-                }
-                if start > end {
-                    start = 0;
-                    end = total.saturating_sub(1);
-                    is_partial = false;
-                }
-                let slice = &SPLASH_MP4[start..=end];
-                let header = if is_partial {
-                    format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    )
-                } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        slice.len()
-                    )
-                };
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(slice);
-            } else if path.starts_with("/icon.png") {
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    APP_ICON_PNG_BYTES.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(APP_ICON_PNG_BYTES);
-            } else if path.starts_with("/setup") {
-                let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-                let auto_start = query.split('&').any(|kv| kv == "auto=1");
-                let desktop_shortcut = query.split('&').any(|kv| kv == "shortcut=1");
-                let html = SETUP_HTML
-                    .replace("__AUTO_START_LABEL__", auto_start_label())
-                    .replace("__AUTO_START__", if auto_start { "true" } else { "false" })
-                    .replace(
-                        "__DESKTOP_SHORTCUT__",
-                        if desktop_shortcut { "true" } else { "false" },
-                    );
-                let body = html.as_bytes();
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body);
-            } else {
-                let body = SPLASH_HTML.as_bytes();
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes());
-                let _ = stream.write_all(body);
-            }
-            let _ = stream.flush();
+            std::thread::spawn(move || handle_ui_connection(stream));
         }
     });
     Some(format!("http://127.0.0.1:{port}"))
@@ -846,6 +864,87 @@ fn copy_text(text: &str) {
     }
 }
 
+struct TrayUi {
+    tray_icon: TrayIcon,
+    status_item: MenuItem,
+    code_item: MenuItem,
+    copy_code_item: MenuItem,
+    reset_code_item: MenuItem,
+    auth_item: MenuItem,
+    reset_creds_item: MenuItem,
+    open_portal_item: MenuItem,
+    open_scope_item: MenuItem,
+    startup_prefs_item: MenuItem,
+    quit_item: MenuItem,
+}
+
+impl TrayUi {
+    fn build(initial_code: &str, initial_state: TrayState) -> Self {
+        let status_item = MenuItem::new("FlightEye Voice Bridge — Starting...", false, None);
+        let code_item = MenuItem::new(format!("Pairing Code: {initial_code}"), false, None);
+        let copy_code_item = MenuItem::new("Copy Pairing Code", true, None);
+        let reset_code_item = MenuItem::new("Regenerate Pairing Code", true, None);
+        let auth_item = MenuItem::new("Authorize Discord", true, None);
+        let reset_creds_item = MenuItem::new("Reset Discord Credentials", true, None);
+        let open_portal_item = MenuItem::new("Open Discord Developer Portal", true, None);
+        let open_scope_item = MenuItem::new("Open ScopeEye", true, None);
+        let startup_prefs_item = MenuItem::new("Startup & Shortcut...", true, None);
+        let quit_item = MenuItem::new("Quit", true, None);
+
+        let menu = Menu::new();
+        let _ = menu.append(&status_item);
+        let _ = menu.append(&code_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&copy_code_item);
+        let _ = menu.append(&reset_code_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&auth_item);
+        let _ = menu.append(&reset_creds_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&open_portal_item);
+        let _ = menu.append(&open_scope_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&startup_prefs_item);
+        let _ = menu.append(&quit_item);
+
+        let tray_icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("FlightEye Voice Bridge")
+            .with_icon(make_status_icon(initial_state))
+            .build()
+            .expect("tray icon");
+
+        let ui = Self {
+            tray_icon,
+            status_item,
+            code_item,
+            copy_code_item,
+            reset_code_item,
+            auth_item,
+            reset_creds_item,
+            open_portal_item,
+            open_scope_item,
+            startup_prefs_item,
+            quit_item,
+        };
+        ui.apply_state(initial_state);
+        ui
+    }
+
+    fn apply_state(&self, st: TrayState) {
+        let label = match st {
+            TrayState::Connected => "Status: Connected to Discord",
+            TrayState::NeedsSetup => "Status: Waiting for setup / auth",
+            TrayState::Disconnected => "Status: Discord Desktop not detected",
+        };
+        self.status_item.set_text(label);
+        let _ = self.tray_icon.set_icon(Some(make_status_icon(st)));
+        let _ = self
+            .tray_icon
+            .set_tooltip(Some(format!("FlightEye Voice Bridge — {label}")));
+    }
+}
+
 fn main() {
     if !acquire_single_instance_lock() {
         return;
@@ -949,75 +1048,63 @@ fn main() {
     });
 
     let ui_base_url = start_local_ui_server();
-    let mut splash_window = if !skip_splash {
-        build_centered_window(&event_loop, SPLASH_WIDTH, SPLASH_HEIGHT, true, true)
-    } else {
-        None
-    };
-    let mut splash_webview = splash_window.as_ref().zip(ui_base_url.as_deref()).and_then(|(win, base)| {
-        let url = format!("{base}/index.html");
-        build_popup_webview(win, &url, (249, 189, 34, 255), app_proxy.clone())
-    });
+    let mut ui_initialized = false;
+    let mut pending_tray_state = TrayState::NeedsSetup;
+    let mut tray_ui: Option<TrayUi> = None;
+    let mut splash_window: Option<Window> = None;
+    let mut splash_webview: Option<WebView> = None;
     let mut setup_window: Option<Window> = None;
     let mut setup_webview: Option<WebView> = None;
     let mut setup_ready = false;
     let mut show_setup_when_ready = false;
     let mut prefs_requested = false;
 
-    let status_item = MenuItem::new("FlightEye Voice Bridge — Starting...", false, None);
-    let code_item = MenuItem::new(format!("Pairing Code: {initial_code}"), false, None);
-    let copy_code_item = MenuItem::new("Copy Pairing Code", true, None);
-    let reset_code_item = MenuItem::new("Regenerate Pairing Code", true, None);
-    let auth_item = MenuItem::new("Authorize Discord", true, None);
-    let reset_creds_item = MenuItem::new("Reset Discord Credentials", true, None);
-    let open_portal_item = MenuItem::new("Open Discord Developer Portal", true, None);
-    let open_scope_item = MenuItem::new("Open ScopeEye", true, None);
-    let startup_prefs_item = MenuItem::new("Startup & Shortcut...", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
-
-    let menu = Menu::new();
-    let _ = menu.append(&status_item);
-    let _ = menu.append(&code_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&copy_code_item);
-    let _ = menu.append(&reset_code_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&auth_item);
-    let _ = menu.append(&reset_creds_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&open_portal_item);
-    let _ = menu.append(&open_scope_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&startup_prefs_item);
-    let _ = menu.append(&quit_item);
-
-    let tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("FlightEye Voice Bridge")
-        .with_icon(make_status_icon(TrayState::NeedsSetup))
-        .build()
-        .expect("tray icon");
-
     event_loop.run(move |event, event_loop_target, control_flow| {
         *control_flow = ControlFlow::Wait;
+
+        if matches!(event, Event::NewEvents(StartCause::Init)) && !ui_initialized {
+            ui_initialized = true;
+            tray_ui = Some(TrayUi::build(&initial_code, pending_tray_state));
+            if !skip_splash {
+                splash_window = build_centered_window(
+                    event_loop_target,
+                    SPLASH_WIDTH,
+                    SPLASH_HEIGHT,
+                    true,
+                    true,
+                );
+                splash_webview = splash_window
+                    .as_ref()
+                    .zip(ui_base_url.as_deref())
+                    .and_then(|(win, base)| {
+                        let url = format!("{base}/index.html");
+                        build_popup_webview(win, &url, (249, 189, 34, 255), app_proxy.clone())
+                    });
+                let splash_watchdog_proxy = app_proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(9));
+                    let _ = splash_watchdog_proxy.send_event(AppEvent::SplashDone);
+                });
+            }
+            return;
+        }
 
         if let Event::UserEvent(app_evt) = event {
             match app_evt {
                 AppEvent::Tray(st) => {
-                    let label = match st {
-                        TrayState::Connected => "Status: Connected to Discord",
-                        TrayState::NeedsSetup => "Status: Waiting for setup / auth",
-                        TrayState::Disconnected => "Status: Discord Desktop not detected",
-                    };
-                    status_item.set_text(label);
-                    let _ = tray_icon.set_icon(Some(make_status_icon(st)));
-                    let _ = tray_icon.set_tooltip(Some(format!("FlightEye Voice Bridge — {label}")));
+                    pending_tray_state = st;
+                    if let Some(ui) = tray_ui.as_ref() {
+                        ui.apply_state(st);
+                    }
                 }
                 AppEvent::Menu(menu_evt) => {
-                    if menu_evt.id == copy_code_item.id() {
+                    let Some(ui) = tray_ui.as_ref() else {
+                        return;
+                    };
+                    if menu_evt.id == ui.copy_code_item.id() {
                         let code = shared.pairing_code.read().unwrap().clone();
                         copy_text(&code);
-                    } else if menu_evt.id == reset_code_item.id() {
+                    } else if menu_evt.id == ui.reset_code_item.id() {
                         let new_code = generate_pairing_code();
                         *shared.pairing_code.write().unwrap() = new_code.clone();
                         {
@@ -1025,24 +1112,28 @@ fn main() {
                             c.pairing_code = new_code.clone();
                             let _ = save_config(&c);
                         }
-                        code_item.set_text(format!("Pairing Code: {new_code}"));
+                        ui.code_item.set_text(format!("Pairing Code: {new_code}"));
                         copy_text(&new_code);
-                    } else if menu_evt.id == auth_item.id() {
+                    } else if menu_evt.id == ui.auth_item.id() {
                         let _ = cmd_tx.try_send(WorkerCommand::Authorize);
-                    } else if menu_evt.id == reset_creds_item.id() {
+                    } else if menu_evt.id == ui.reset_creds_item.id() {
                         let _ = cmd_tx.try_send(WorkerCommand::ResetCredentials);
-                    } else if menu_evt.id == open_portal_item.id() {
-                        let _ = open::that(DEV_PORTAL_URL);
-                    } else if menu_evt.id == open_scope_item.id() {
-                        let _ = open::that(SCOPEYE_URL);
-                    } else if menu_evt.id == startup_prefs_item.id() {
+                    } else if menu_evt.id == ui.open_portal_item.id() {
+                        std::thread::spawn(|| {
+                            let _ = open::that(DEV_PORTAL_URL);
+                        });
+                    } else if menu_evt.id == ui.open_scope_item.id() {
+                        std::thread::spawn(|| {
+                            let _ = open::that(SCOPEYE_URL);
+                        });
+                    } else if menu_evt.id == ui.startup_prefs_item.id() {
                         if let Some(win) = setup_window.as_ref() {
                             win.set_focus();
                         } else if !prefs_requested {
                             prefs_requested = true;
                             spawn_load_prefs_state(app_proxy.clone(), true);
                         }
-                    } else if menu_evt.id == quit_item.id() {
+                    } else if menu_evt.id == ui.quit_item.id() {
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -1054,6 +1145,9 @@ fn main() {
                     }
                 }
                 AppEvent::SplashDone => {
+                    if splash_window.is_none() && splash_webview.is_none() {
+                        return;
+                    }
                     let completed = cfg.read().unwrap().startup_prompt_completed;
                     if completed {
                         splash_webview.take();
@@ -1168,6 +1262,12 @@ fn main() {
                     }
                     setup_ready = false;
                     show_setup_when_ready = false;
+                    if let Some(win) = setup_window.as_ref() {
+                        win.set_visible(false);
+                    }
+                    if let Some(win) = splash_window.as_ref() {
+                        win.set_visible(false);
+                    }
                     setup_webview.take();
                     setup_window.take();
                     splash_webview.take();
@@ -1189,6 +1289,12 @@ fn main() {
                     }
                     setup_ready = false;
                     show_setup_when_ready = false;
+                    if let Some(win) = setup_window.as_ref() {
+                        win.set_visible(false);
+                    }
+                    if let Some(win) = splash_window.as_ref() {
+                        win.set_visible(false);
+                    }
                     setup_webview.take();
                     setup_window.take();
                     splash_webview.take();

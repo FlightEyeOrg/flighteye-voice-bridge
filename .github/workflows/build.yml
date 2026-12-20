@@ -133,14 +133,19 @@ jobs:
           PLIST
 
           codesign --force --deep --sign - "$APP_DIR"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/flighteye-voice-bridge-macos-${{ matrix.arch }}.zip"
-          rm -rf "$APP_DIR"
+          DMG_STAGE="dist/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          mv "$APP_DIR" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "FlightEye Voice Bridge" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/flighteye-voice-bridge-macos-${{ matrix.arch }}.dmg"
+          rm -rf "$DMG_STAGE"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: flighteye-voice-bridge-macos-${{ matrix.arch }}
-          path: dist/flighteye-voice-bridge-macos-${{ matrix.arch }}.zip
+          path: dist/flighteye-voice-bridge-macos-${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   build-linux:
@@ -218,8 +223,8 @@ jobs:
         with:
           files: |
             dist/flighteye-voice-bridge.exe
-            dist/flighteye-voice-bridge-macos-arm64.zip
-            dist/flighteye-voice-bridge-macos-x64.zip
+            dist/flighteye-voice-bridge-macos-arm64.dmg
+            dist/flighteye-voice-bridge-macos-x64.dmg
             dist/flighteye-voice-bridge-linux-x64.tar.gz
           generate_release_notes: true
 
@@ -232,7 +237,7 @@ jobs:
           body: "Automatically built from `main` (`${{ github.sha }}`) for Windows (x64), macOS (Apple Silicon & Intel), and Linux (x64)."
           files: |
             dist/flighteye-voice-bridge.exe
-            dist/flighteye-voice-bridge-macos-arm64.zip
-            dist/flighteye-voice-bridge-macos-x64.zip
+            dist/flighteye-voice-bridge-macos-arm64.dmg
+            dist/flighteye-voice-bridge-macos-x64.dmg
             dist/flighteye-voice-bridge-linux-x64.tar.gz
           make_latest: "true"

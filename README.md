@@ -25,8 +25,8 @@ Open-source local tray companion that connects **your own** personal Discord Dev
 Pre-built binaries are published automatically on [GitHub Releases](https://github.com/FlightEyeOrg/flighteye-voice-bridge/releases/latest):
 
 - **Windows (x64):** `flighteye-voice-bridge.exe`
-- **macOS (Apple Silicon):** `flighteye-voice-bridge-macos-arm64.zip` (`FlightEye Voice Bridge.app`)
-- **macOS (Intel):** `flighteye-voice-bridge-macos-x64.zip` (`FlightEye Voice Bridge.app`)
+- **macOS (Apple Silicon):** `flighteye-voice-bridge-macos-arm64.dmg` (open and drag **FlightEye Voice Bridge.app** into **Applications**)
+- **macOS (Intel):** `flighteye-voice-bridge-macos-x64.dmg` (open and drag **FlightEye Voice Bridge.app** into **Applications**)
   - macOS builds are ad-hoc signed (not Apple notarized), so Gatekeeper will say it cannot verify the app is free of malware on first launch. To open it:
     1. Try opening **FlightEye Voice Bridge** once.
     2. Go to **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to `"FlightEye Voice Bridge" was blocked to protect your Mac.`
