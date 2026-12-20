@@ -141,24 +141,28 @@ async fn handle_client(
     mut event_rx: broadcast::Receiver<BridgeEvent>,
     cmd_tx: mpsc::Sender<WorkerCommand>,
 ) {
-    let ws_stream = match accept_hdr_async(stream, |req: &Request, resp: Response| {
-        let origin = req
-            .headers()
-            .get("Origin")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if is_origin_allowed(origin) {
-            Ok(resp)
-        } else {
-            let mut err = ErrorResponse::new(Some("Forbidden origin".to_string()));
-            *err.status_mut() = StatusCode::FORBIDDEN;
-            Err(err)
-        }
-    })
+    let _ = stream.set_nodelay(true);
+    let ws_stream = match timeout(
+        Duration::from_secs(5),
+        accept_hdr_async(stream, |req: &Request, resp: Response| {
+            let origin = req
+                .headers()
+                .get("Origin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if is_origin_allowed(origin) {
+                Ok(resp)
+            } else {
+                let mut err = ErrorResponse::new(Some("Forbidden origin".to_string()));
+                *err.status_mut() = StatusCode::FORBIDDEN;
+                Err(err)
+            }
+        }),
+    )
     .await
     {
-        Ok(ws) => ws,
-        Err(_) => return,
+        Ok(Ok(ws)) => ws,
+        _ => return,
     };
 
     let (mut sink, mut source) = ws_stream.split();

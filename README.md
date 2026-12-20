@@ -45,6 +45,12 @@ Pre-built binaries are published automatically on [GitHub Releases](https://gith
     On macOS 14 and earlier, right-click → **Open** also works.
 - **Linux (x64):** `flighteye-voice-bridge-linux-x64.tar.gz` (requires WebKitGTK 4.1, GTK 3, AppIndicator3, and a Secret Service keyring such as GNOME Keyring or KWallet)
 
+## Browser Compatibility
+
+- **Recommended:** **Chrome**, **Edge**, and **Brave** (allow Local Network Access if prompted; disable Shields/ad blockers for `flighteye.org` if blocked).
+- **Firefox:** Supported. If it stays stuck or cannot reach the bridge, allow Local Network Access, disable content blockers for `flighteye.org`, or check `network.websocket.allowInsecureFromHTTPS` in `about:config`.
+- **Safari (not supported):** Apple's WebKit blocks all unencrypted `ws://127.0.0.1` / `ws://localhost` connections from `https://` pages (mixed-content restriction) with no user setting to bypass it. Use **Chrome, Edge, Brave, or Firefox** on macOS to connect ScopeEye Beta to FlightEye Voice Bridge.
+
 ## Build From Source
 
 Linux system packages (Debian/Ubuntu):
