@@ -42,7 +42,10 @@ jobs:
   release:
     name: Publish Release
     needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,8 +56,19 @@ jobs:
           name: flighteye-voice-bridge-windows-x64
           path: dist
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/flighteye-voice-bridge.exe
           generate_release_notes: true
+
+      - name: Update Latest Release (main)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build
+          body: "Automatically built from `main` (`${{ github.sha }}`)."
+          files: dist/flighteye-voice-bridge.exe
+          make_latest: "true"
