@@ -15,8 +15,9 @@ use rpc_events::{BridgeEvent, PresenceState};
 use serde::Deserialize;
 use std::sync::{Arc, RwLock};
 use system::{
-    auto_start_label, desktop_shortcut_exists, is_auto_start_enabled, set_auto_start,
-    set_desktop_shortcut, should_skip_splash, APP_ICON_PNG_BYTES,
+    auto_start_label, desktop_shortcut_exists, is_auto_start_enabled, send_startup_notification,
+    set_auto_start, set_desktop_shortcut, should_skip_splash, sync_auto_start_if_enabled,
+    APP_ICON_PNG_BYTES,
 };
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause};
@@ -589,6 +590,8 @@ fn start_local_ui_server() -> Option<String> {
 
 enum AppEvent {
     Tray(TrayState),
+    RetryTray(u32),
+    EnsureTrayVisible,
     Menu(MenuEvent),
     PreloadSetup,
     SplashDone,
@@ -750,6 +753,46 @@ fn spawn_load_prefs_state(proxy: EventLoopProxy<AppEvent>, show_immediately: boo
     });
 }
 
+fn hide_and_drop_window(webview: &mut Option<WebView>, window: &mut Option<Window>) {
+    if let Some(win) = window.as_ref() {
+        win.set_visible(false);
+    }
+    webview.take();
+    window.take();
+}
+
+fn schedule_setup_ready_fallback(proxy: EventLoopProxy<AppEvent>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = proxy.send_event(AppEvent::SetupReady);
+    });
+}
+
+fn schedule_tray_retry(proxy: EventLoopProxy<AppEvent>, attempt: u32) {
+    let shift = attempt.min(4);
+    let delay_ms = (500u64.saturating_mul(1u64 << shift)).min(5000);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        let _ = proxy.send_event(AppEvent::RetryTray(attempt));
+    });
+}
+
+#[cfg(windows)]
+fn schedule_ensure_tray_visible(proxy: EventLoopProxy<AppEvent>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = proxy.send_event(AppEvent::EnsureTrayVisible);
+    });
+}
+
+fn tray_status_label(st: TrayState) -> &'static str {
+    match st {
+        TrayState::Connected => "Status: Connected to Discord",
+        TrayState::NeedsSetup => "Status: Waiting for setup / auth",
+        TrayState::Disconnected => "Status: Discord Desktop not detected",
+    }
+}
+
 fn show_setup_popup(
     splash_webview: &mut Option<WebView>,
     splash_window: &mut Option<Window>,
@@ -764,11 +807,7 @@ fn show_setup_popup(
     if let Some(wv) = setup_webview.as_ref() {
         let _ = wv.evaluate_script("window.__enter && window.__enter();");
     }
-    if let Some(win) = splash_window.as_ref() {
-        win.set_visible(false);
-    }
-    splash_webview.take();
-    splash_window.take();
+    hide_and_drop_window(splash_webview, splash_window);
 }
 
 fn make_status_icon(state: TrayState) -> Icon {
@@ -879,8 +918,9 @@ struct TrayUi {
 }
 
 impl TrayUi {
-    fn build(initial_code: &str, initial_state: TrayState) -> Self {
-        let status_item = MenuItem::new("FlightEye Voice Bridge — Starting...", false, None);
+    fn build(initial_code: &str, initial_state: TrayState) -> Result<Self, String> {
+        let initial_label = tray_status_label(initial_state);
+        let status_item = MenuItem::new(initial_label, false, None);
         let code_item = MenuItem::new(format!("Pairing Code: {initial_code}"), false, None);
         let copy_code_item = MenuItem::new("Copy Pairing Code", true, None);
         let reset_code_item = MenuItem::new("Regenerate Pairing Code", true, None);
@@ -909,12 +949,12 @@ impl TrayUi {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("FlightEye Voice Bridge")
+            .with_tooltip(format!("FlightEye Voice Bridge — {initial_label}"))
             .with_icon(make_status_icon(initial_state))
             .build()
-            .expect("tray icon");
+            .map_err(|e| format!("Tray build failed: {e}"))?;
 
-        let ui = Self {
+        Ok(Self {
             tray_icon,
             status_item,
             code_item,
@@ -926,22 +966,23 @@ impl TrayUi {
             open_scope_item,
             startup_prefs_item,
             quit_item,
-        };
-        ui.apply_state(initial_state);
-        ui
+        })
     }
 
     fn apply_state(&self, st: TrayState) {
-        let label = match st {
-            TrayState::Connected => "Status: Connected to Discord",
-            TrayState::NeedsSetup => "Status: Waiting for setup / auth",
-            TrayState::Disconnected => "Status: Discord Desktop not detected",
-        };
+        let label = tray_status_label(st);
         self.status_item.set_text(label);
-        let _ = self.tray_icon.set_icon(Some(make_status_icon(st)));
-        let _ = self
-            .tray_icon
-            .set_tooltip(Some(format!("FlightEye Voice Bridge — {label}")));
+        let tooltip = format!("FlightEye Voice Bridge — {label}");
+        if self.tray_icon.set_icon(Some(make_status_icon(st))).is_err() {
+            let _ = self.tray_icon.set_visible(true);
+            let _ = self.tray_icon.set_icon(Some(make_status_icon(st)));
+        }
+        let _ = self.tray_icon.set_tooltip(Some(tooltip));
+    }
+
+    fn ensure_visible(&self, st: TrayState) {
+        let _ = self.tray_icon.set_visible(true);
+        self.apply_state(st);
     }
 }
 
@@ -952,8 +993,15 @@ fn main() {
 
     let skip_splash = should_skip_splash(std::env::args().skip(1));
     let cfg = Arc::new(RwLock::new(load_config()));
-    let initial_code = cfg.read().unwrap().pairing_code.clone();
-    let ws_port = cfg.read().unwrap().ws_port;
+    let (initial_code, ws_port, auto_start_enabled) = {
+        let c = cfg.read().unwrap();
+        (c.pairing_code.clone(), c.ws_port, c.auto_start_enabled)
+    };
+    if auto_start_enabled {
+        std::thread::spawn(move || {
+            sync_auto_start_if_enabled(true);
+        });
+    }
 
     let initial_status = BridgeEvent::Status {
         discord_connected: false,
@@ -1049,6 +1097,7 @@ fn main() {
 
     let ui_base_url = start_local_ui_server();
     let mut ui_initialized = false;
+    let mut startup_notification_sent = false;
     let mut pending_tray_state = TrayState::NeedsSetup;
     let mut tray_ui: Option<TrayUi> = None;
     let mut splash_window: Option<Window> = None;
@@ -1064,7 +1113,21 @@ fn main() {
 
         if matches!(event, Event::NewEvents(StartCause::Init)) && !ui_initialized {
             ui_initialized = true;
-            tray_ui = Some(TrayUi::build(&initial_code, pending_tray_state));
+            let code_now = shared.pairing_code.read().unwrap().clone();
+            match TrayUi::build(&code_now, pending_tray_state) {
+                Ok(ui) => {
+                    tray_ui = Some(ui);
+                    if !startup_notification_sent {
+                        startup_notification_sent = true;
+                        send_startup_notification();
+                    }
+                    #[cfg(windows)]
+                    schedule_ensure_tray_visible(app_proxy.clone());
+                }
+                Err(_) => {
+                    schedule_tray_retry(app_proxy.clone(), 0);
+                }
+            }
             if !skip_splash {
                 splash_window = build_centered_window(
                     event_loop_target,
@@ -1095,6 +1158,31 @@ fn main() {
                     pending_tray_state = st;
                     if let Some(ui) = tray_ui.as_ref() {
                         ui.apply_state(st);
+                    }
+                }
+                AppEvent::RetryTray(attempt) => {
+                    if tray_ui.is_some() {
+                        return;
+                    }
+                    let code_now = shared.pairing_code.read().unwrap().clone();
+                    match TrayUi::build(&code_now, pending_tray_state) {
+                        Ok(ui) => {
+                            tray_ui = Some(ui);
+                            if !startup_notification_sent {
+                                startup_notification_sent = true;
+                                send_startup_notification();
+                            }
+                            #[cfg(windows)]
+                            schedule_ensure_tray_visible(app_proxy.clone());
+                        }
+                        Err(_) => {
+                            schedule_tray_retry(app_proxy.clone(), attempt.saturating_add(1));
+                        }
+                    }
+                }
+                AppEvent::EnsureTrayVisible => {
+                    if let Some(ui) = tray_ui.as_ref() {
+                        ui.ensure_visible(pending_tray_state);
                     }
                 }
                 AppEvent::Menu(menu_evt) => {
@@ -1150,8 +1238,7 @@ fn main() {
                     }
                     let completed = cfg.read().unwrap().startup_prompt_completed;
                     if completed {
-                        splash_webview.take();
-                        splash_window.take();
+                        hide_and_drop_window(&mut splash_webview, &mut splash_window);
                     } else if setup_ready && setup_window.is_some() {
                         show_setup_popup(
                             &mut splash_webview,
@@ -1165,12 +1252,8 @@ fn main() {
                         if !prefs_requested && setup_window.is_none() {
                             prefs_requested = true;
                             spawn_load_prefs_state(app_proxy.clone(), true);
-                        } else {
-                            let fallback_proxy = app_proxy.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(400));
-                                let _ = fallback_proxy.send_event(AppEvent::SetupReady);
-                            });
+                        } else if setup_window.is_some() {
+                            schedule_setup_ready_fallback(app_proxy.clone());
                         }
                     }
                 }
@@ -1181,8 +1264,8 @@ fn main() {
                 } => {
                     prefs_requested = false;
                     let Some(base) = ui_base_url.as_deref() else {
-                        splash_webview.take();
-                        splash_window.take();
+                        show_setup_when_ready = false;
+                        hide_and_drop_window(&mut splash_webview, &mut splash_window);
                         return;
                     };
                     let url = format!(
@@ -1208,15 +1291,19 @@ fn main() {
                             build_popup_webview(win, &url, (9, 9, 11, 255), app_proxy.clone())
                         });
                     }
-                    if show_immediately {
-                        let fallback_proxy = app_proxy.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(400));
-                            let _ = fallback_proxy.send_event(AppEvent::SetupReady);
-                        });
+                    if setup_window.is_none() {
+                        show_setup_when_ready = false;
+                        hide_and_drop_window(&mut splash_webview, &mut splash_window);
+                        return;
+                    }
+                    if show_immediately || show_setup_when_ready {
+                        schedule_setup_ready_fallback(app_proxy.clone());
                     }
                 }
                 AppEvent::SetupReady => {
+                    if setup_window.is_none() {
+                        return;
+                    }
                     setup_ready = true;
                     if show_setup_when_ready {
                         show_setup_when_ready = false;

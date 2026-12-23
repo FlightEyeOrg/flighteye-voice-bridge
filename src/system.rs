@@ -7,6 +7,14 @@ pub const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/flighteye.ico");
 pub const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/flighteye.png");
 #[cfg(windows)]
 pub const SHORTCUT_NAME: &str = "FlightEye Voice Bridge.lnk";
+pub const NOTIFICATION_TITLE: &str = "FlightEye Voice Bridge";
+#[cfg(windows)]
+const APP_USER_MODEL_ID: &str = "FlightEye.VoiceBridge";
+#[cfg(windows)]
+const AUMID_REG_PATH: &str = "Software\\Classes\\AppUserModelId\\FlightEye.VoiceBridge";
+#[cfg(windows)]
+const USER_SHELL_FOLDERS_PATH: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 
 #[cfg(windows)]
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -61,7 +69,56 @@ pub fn ensure_icon_file() -> Option<PathBuf> {
     Some(icon_path)
 }
 
-#[cfg(any(target_os = "linux", test))]
+pub fn startup_tray_notification_body_for(os: &str) -> &'static str {
+    match os {
+        "windows" => {
+            "FlightEye is running in the system tray (located in the bottom-right corner of the taskbar, possibly under the ^ hidden icons arrow)."
+        }
+        "macos" => {
+            "FlightEye is running in the menu bar (located in the top-right corner of the screen near the clock)."
+        }
+        "linux" => {
+            "FlightEye is running in the system tray (located in the panel indicator area, typically top-right or bottom-right)."
+        }
+        _ => "FlightEye is running in the system tray.",
+    }
+}
+
+pub fn startup_tray_notification_body() -> &'static str {
+    startup_tray_notification_body_for(std::env::consts::OS)
+}
+
+#[cfg(any(windows, test))]
+fn expand_windows_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = std::env::var_os(var_name) {
+                    out.push_str(&val.to_string_lossy());
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push('%');
+            rest = after_start;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
 fn ensure_png_icon_file() -> Option<PathBuf> {
     let dir = config_path()?.parent()?.to_path_buf();
     fs::create_dir_all(&dir).ok()?;
@@ -297,8 +354,154 @@ fn reg_value_exists(subkey: &str, name: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn get_reg_sz(subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let name_w = to_wide(name);
+    let mut val_type = 0u32;
+    let mut byte_len = 0u32;
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if size_status != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || byte_len == 0 {
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let u16_len = (byte_len as usize).div_ceil(std::mem::size_of::<u16>());
+    let mut buf = vec![0u16; u16_len];
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if read_status != ERROR_SUCCESS {
+        return None;
+    }
+    let valid_u16 = (byte_len as usize / std::mem::size_of::<u16>()).min(buf.len());
+    let mut slice = &buf[..valid_u16];
+    while let Some(&0) = slice.last() {
+        slice = &slice[..slice.len() - 1];
+    }
+    let value = String::from_utf16_lossy(slice);
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+#[cfg(windows)]
 pub fn is_auto_start_enabled() -> bool {
     reg_value_exists(RUN_KEY_PATH, RUN_VALUE_NAME)
+}
+
+#[cfg(windows)]
+pub fn sync_auto_start_if_enabled(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = build_command_value(&exe, "--autostart");
+    let current = get_reg_sz(RUN_KEY_PATH, RUN_VALUE_NAME);
+    if current.as_deref() != Some(expected.as_str()) {
+        let _ = set_reg_sz(RUN_KEY_PATH, Some(RUN_VALUE_NAME), &expected);
+    }
+}
+
+#[cfg(windows)]
+fn register_windows_aumid() -> Option<String> {
+    let _ = set_reg_sz(AUMID_REG_PATH, Some("DisplayName"), NOTIFICATION_TITLE);
+    if let Some(icon_path) = ensure_png_icon_file() {
+        let icon_uri = url::Url::from_file_path(&icon_path)
+            .ok()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| icon_path.to_string_lossy().to_string());
+        let _ = set_reg_sz(AUMID_REG_PATH, Some("IconUri"), &icon_uri);
+        return Some(icon_uri);
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn send_startup_notification() {
+    let title = NOTIFICATION_TITLE.to_string();
+    let body = startup_tray_notification_body().to_string();
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let icon_uri = register_windows_aumid().unwrap_or_default();
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$title = [System.Security.SecurityElement]::Escape($env:FE_NOTIF_TITLE)
+$body = [System.Security.SecurityElement]::Escape($env:FE_NOTIF_BODY)
+$icon = ''
+if ($env:FE_NOTIF_ICON) {
+    $escapedIcon = [System.Security.SecurityElement]::Escape($env:FE_NOTIF_ICON)
+    $icon = "<image placement=`"appLogoOverride`" src=`"$escapedIcon`"/>"
+}
+$xmlStr = "<toast><visual><binding template=`"ToastGeneric`"><text>$title</text><text>$body</text>$icon</binding></visual></toast>"
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml($xmlStr)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+try {
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:FE_NOTIF_AUMID)
+    $notifier.Show($toast)
+} catch {
+    $fallbackId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($fallbackId)
+    $notifier.Show($toast)
+}
+"#;
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .env("FE_NOTIF_TITLE", title)
+            .env("FE_NOTIF_BODY", body)
+            .env("FE_NOTIF_ICON", icon_uri)
+            .env("FE_NOTIF_AUMID", APP_USER_MODEL_ID)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -321,6 +524,40 @@ pub fn is_auto_start_enabled() -> bool {
     macos_launch_agent_path()
         .map(|p| p.exists())
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+pub fn sync_auto_start_if_enabled(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Some(path) = macos_launch_agent_path() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = build_macos_launch_agent_plist(&exe);
+    let current = fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(expected.as_str()) {
+        let _ = set_auto_start(true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn send_startup_notification() {
+    let title = NOTIFICATION_TITLE.to_string();
+    let body = startup_tray_notification_body().to_string();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                &title,
+                &body,
+            ])
+            .output();
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -457,6 +694,40 @@ pub fn is_auto_start_enabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub fn sync_auto_start_if_enabled(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Some(path) = linux_autostart_path() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let icon = ensure_png_icon_file();
+    let expected = build_linux_desktop_entry(&exe, icon.as_deref(), true);
+    let current = fs::read_to_string(&path).ok();
+    if current.as_deref() != Some(expected.as_str()) {
+        let _ = set_auto_start(true);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_startup_notification() {
+    let title = NOTIFICATION_TITLE.to_string();
+    let body = startup_tray_notification_body().to_string();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("notify-send");
+        cmd.arg(format!("--app-name={NOTIFICATION_TITLE}"))
+            .arg("--expire-time=6000");
+        if let Some(icon) = ensure_png_icon_file() {
+            cmd.arg(format!("--icon={}", icon.display()));
+        }
+        let _ = cmd.arg(&title).arg(&body).output();
+    });
+}
+
+#[cfg(target_os = "linux")]
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
     let path = linux_autostart_path()
         .ok_or_else(|| "Unable to determine autostart directory".to_string())?;
@@ -519,6 +790,14 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
 fn resolve_desktop_dir() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    if let Some(raw) = get_reg_sz(USER_SHELL_FOLDERS_PATH, "Desktop") {
+        let expanded = expand_windows_env_vars(&raw);
+        let path = PathBuf::from(expanded);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new("powershell.exe")
@@ -607,6 +886,12 @@ pub fn is_auto_start_enabled() -> bool {
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn sync_auto_start_if_enabled(_enabled: bool) {}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn send_startup_notification() {}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
@@ -689,5 +974,32 @@ mod tests {
         assert!(!APP_ICON_PNG_BYTES.is_empty());
         assert!(!auto_start_label().is_empty());
         let _ = ensure_png_icon_file;
+    }
+
+    #[test]
+    fn startup_notification_includes_os_location_in_parentheses() {
+        for os in ["windows", "macos", "linux"] {
+            let body = startup_tray_notification_body_for(os);
+            assert!(body.contains("FlightEye"), "missing FlightEye for {os}");
+            assert!(body.contains('(') && body.contains(')'), "missing parenthesized location for {os}");
+        }
+        assert!(startup_tray_notification_body_for("windows").to_lowercase().contains("taskbar"));
+        assert!(startup_tray_notification_body_for("macos").to_lowercase().contains("menu bar"));
+        assert!(startup_tray_notification_body_for("linux").to_lowercase().contains("panel"));
+    }
+
+    #[test]
+    fn expands_windows_env_vars_in_shell_folder_path() {
+        let key = "FE_TEST_DESKTOP_ROOT";
+        std::env::set_var(key, r"C:\Users\Pilot");
+        assert_eq!(
+            expand_windows_env_vars(r"%FE_TEST_DESKTOP_ROOT%\Desktop"),
+            r"C:\Users\Pilot\Desktop"
+        );
+        std::env::remove_var(key);
+        assert_eq!(
+            expand_windows_env_vars(r"%FE_UNKNOWN_VAR_XYZ%\Desktop"),
+            r"%FE_UNKNOWN_VAR_XYZ%\Desktop"
+        );
     }
 }
