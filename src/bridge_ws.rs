@@ -3,18 +3,54 @@ use crate::updater::UpdateInfo;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 use tokio::time::timeout;
-use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 12;
+const MAX_PRE_AUTH_CONNECTIONS: usize = 4;
+const MAX_WS_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_PAIR_FAILURES: u32 = 5;
+const PAIR_BASE_LOCKOUT_SECS: u64 = 30;
+const PAIR_MAX_LOCKOUT_SECS: u64 = 300;
+const MAX_PRESENCE_FIELD_CHARS: usize = 128;
+
+#[derive(Default)]
+struct PairingLimiter {
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl PairingLimiter {
+    fn is_locked(&self) -> bool {
+        self.locked_until.map(|t| Instant::now() < t).unwrap_or(false)
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_PAIR_FAILURES {
+            let exp = (self.consecutive_failures - MAX_PAIR_FAILURES).min(4);
+            let secs = PAIR_BASE_LOCKOUT_SECS
+                .saturating_mul(1u64 << exp)
+                .min(PAIR_MAX_LOCKOUT_SECS);
+            self.locked_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until = None;
+    }
+}
 
 pub enum WorkerCommand {
     Configure {
@@ -75,11 +111,13 @@ enum ClientMessage {
 #[derive(Clone)]
 pub struct SharedState {
     pub pairing_code: Arc<RwLock<String>>,
+    pub pairing_gen_tx: watch::Sender<u64>,
     pub last_status: Arc<RwLock<BridgeEvent>>,
     pub last_snapshot: Arc<RwLock<BridgeEvent>>,
     pub last_voice_settings: Arc<RwLock<BridgeEvent>>,
     pub last_presence: Arc<RwLock<PresenceState>>,
     pub update_required: Arc<RwLock<Option<UpdateInfo>>>,
+    pub update_notify: Arc<Notify>,
 }
 
 pub fn is_origin_allowed(origin: &str) -> bool {
@@ -90,11 +128,17 @@ pub fn is_origin_allowed(origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if trimmed != parsed.origin().ascii_serialization() {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     let scheme = parsed.scheme();
-    if scheme == "https" && (host == "flighteye.org" || host == "www.flighteye.org" || host.ends_with(".flighteye.org")) {
+    if scheme == "https" && (host == "flighteye.org" || host == "www.flighteye.org") {
         return true;
     }
     if (scheme == "http" || scheme == "https")
@@ -103,6 +147,33 @@ pub fn is_origin_allowed(origin: &str) -> bool {
         return true;
     }
     false
+}
+
+fn is_valid_client_id(id: &str) -> bool {
+    (17..=20).contains(&id.len()) && id.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_valid_redirect_uri(uri: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => parsed.host_str() == Some("127.0.0.1") && parsed.port().is_some(),
+        _ => false,
+    }
+}
+
+fn sanitize_presence_str(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 pub fn verify_pairing_code(expected: &str, provided: &str) -> bool {
@@ -124,16 +195,29 @@ pub async fn run_bridge_server(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let total_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let pre_auth_sem = Arc::new(Semaphore::new(MAX_PRE_AUTH_CONNECTIONS));
+    let limiter = Arc::new(Mutex::new(PairingLimiter::default()));
 
     loop {
         let Ok((stream, _peer)) = listener.accept().await else {
             continue;
         };
+        let Ok(conn_permit) = total_sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let Ok(pre_auth_permit) = pre_auth_sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let shared_c = shared.clone();
         let event_rx = event_tx.subscribe();
         let cmd_tx_c = cmd_tx.clone();
+        let limiter_c = limiter.clone();
         tokio::spawn(async move {
-            handle_client(stream, shared_c, event_rx, cmd_tx_c).await;
+            let _conn_permit = conn_permit;
+            handle_client(stream, shared_c, event_rx, cmd_tx_c, limiter_c, pre_auth_permit).await;
         });
     }
 }
@@ -143,24 +227,33 @@ async fn handle_client(
     shared: SharedState,
     mut event_rx: broadcast::Receiver<BridgeEvent>,
     cmd_tx: mpsc::Sender<WorkerCommand>,
+    limiter: Arc<Mutex<PairingLimiter>>,
+    pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
+    ws_config.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
     let ws_stream = match timeout(
         Duration::from_secs(5),
-        accept_hdr_async(stream, |req: &Request, resp: Response| {
-            let origin = req
-                .headers()
-                .get("Origin")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if is_origin_allowed(origin) {
-                Ok(resp)
-            } else {
-                let mut err = ErrorResponse::new(Some("Forbidden origin".to_string()));
-                *err.status_mut() = StatusCode::FORBIDDEN;
-                Err(err)
-            }
-        }),
+        accept_hdr_async_with_config(
+            stream,
+            |req: &Request, resp: Response| {
+                let origin = req
+                    .headers()
+                    .get("Origin")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if is_origin_allowed(origin) {
+                    Ok(resp)
+                } else {
+                    let mut err = ErrorResponse::new(Some("Forbidden origin".to_string()));
+                    *err.status_mut() = StatusCode::FORBIDDEN;
+                    Err(err)
+                }
+            },
+            Some(ws_config),
+        ),
     )
     .await
     {
@@ -170,19 +263,43 @@ async fn handle_client(
 
     let (mut sink, mut source) = ws_stream.split();
 
-    let paired = timeout(Duration::from_secs(5), source.next()).await;
-    let code_ok = match paired {
-        Ok(Some(Ok(Message::Text(txt)))) => match serde_json::from_str::<ClientMessage>(&txt) {
-            Ok(ClientMessage::Pair { code }) => {
-                let expected = shared.pairing_code.read().unwrap().clone();
-                verify_pairing_code(&expected, &code)
+    if limiter.lock().unwrap().is_locked() {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "Too many failed pairing attempts".into(),
+            })))
+            .await;
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut code_ok = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, source.next()).await {
+            Ok(Some(Ok(Message::Ping(data)))) => {
+                if sink.send(Message::Pong(data)).await.is_err() {
+                    return;
+                }
             }
-            _ => false,
-        },
-        _ => false,
-    };
+            Ok(Some(Ok(Message::Pong(_)))) => continue,
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(ClientMessage::Pair { code }) = serde_json::from_str::<ClientMessage>(&txt) {
+                    let expected = shared.pairing_code.read().unwrap().clone();
+                    code_ok = verify_pairing_code(&expected, &code);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
 
     if !code_ok {
+        limiter.lock().unwrap().record_failure();
         let _ = sink
             .send(Message::Close(Some(CloseFrame {
                 code: CloseCode::Policy,
@@ -192,6 +309,10 @@ async fn handle_client(
         return;
     }
 
+    limiter.lock().unwrap().record_success();
+    drop(pre_auth_permit);
+
+    let mut pairing_gen_rx = shared.pairing_gen_tx.subscribe();
     let initial_status = shared.last_status.read().unwrap().clone();
     let initial_snap = shared.last_snapshot.read().unwrap().clone();
     let initial_settings = shared.last_voice_settings.read().unwrap().clone();
@@ -222,6 +343,17 @@ async fn handle_client(
 
     loop {
         tokio::select! {
+            changed = pairing_gen_rx.changed() => {
+                if changed.is_ok() {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "Pairing code rotated".into(),
+                        })))
+                        .await;
+                }
+                break;
+            }
             evt = event_rx.recv() => {
                 match evt {
                     Ok(payload) => {
@@ -258,13 +390,22 @@ async fn handle_client(
                         match cmd {
                             ClientMessage::Configure { client_id, client_secret, redirect_uri } => {
                                 let clean_id = client_id.trim().to_string();
-                                if !clean_id.is_empty() && clean_id.chars().all(|c| c.is_ascii_digit()) {
-                                    let _ = cmd_tx.send(WorkerCommand::Configure {
-                                        client_id: clean_id,
-                                        client_secret,
-                                        redirect_uri,
-                                    }).await;
+                                let clean_redirect = redirect_uri
+                                    .map(|u| u.trim().to_string())
+                                    .filter(|u| !u.is_empty());
+                                if !is_valid_client_id(&clean_id) {
+                                    continue;
                                 }
+                                if let Some(ref uri) = clean_redirect {
+                                    if !is_valid_redirect_uri(uri) {
+                                        continue;
+                                    }
+                                }
+                                let _ = cmd_tx.send(WorkerCommand::Configure {
+                                    client_id: clean_id,
+                                    client_secret,
+                                    redirect_uri: clean_redirect,
+                                }).await;
                             }
                             ClientMessage::Authorize => {
                                 let _ = cmd_tx.send(WorkerCommand::Authorize).await;
@@ -291,11 +432,12 @@ async fn handle_client(
                                 total_aircraft_count,
                             } => {
                                 let clean_opt = |v: Option<String>| {
-                                    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                    v.map(|s| sanitize_presence_str(&s, MAX_PRESENCE_FIELD_CHARS))
+                                        .filter(|s| !s.is_empty())
                                 };
                                 let presence = PresenceState {
                                     connected,
-                                    mode: mode.trim().to_string(),
+                                    mode: sanitize_presence_str(&mode, MAX_PRESENCE_FIELD_CHARS),
                                     position: clean_opt(position),
                                     freq: clean_opt(freq),
                                     fir: clean_opt(fir),
@@ -329,10 +471,14 @@ mod tests {
     fn validates_origin_allowlist() {
         assert!(is_origin_allowed("https://flighteye.org"));
         assert!(is_origin_allowed("https://www.flighteye.org"));
-        assert!(is_origin_allowed("https://beta.flighteye.org"));
+        assert!(!is_origin_allowed("https://beta.flighteye.org"));
         assert!(is_origin_allowed("http://localhost:5173"));
         assert!(is_origin_allowed("http://localhost:5174"));
         assert!(is_origin_allowed("http://127.0.0.1:5174"));
+        assert!(is_origin_allowed("http://[::1]:5174"));
+        assert!(!is_origin_allowed("https://flighteye.org/path"));
+        assert!(!is_origin_allowed("https://flighteye.org?a=1"));
+        assert!(!is_origin_allowed("https://user@flighteye.org"));
         assert!(!is_origin_allowed("https://evil.example"));
         assert!(!is_origin_allowed("https://flighteye.org.evil.example"));
         assert!(!is_origin_allowed("http://localhost.evil.example:5174"));

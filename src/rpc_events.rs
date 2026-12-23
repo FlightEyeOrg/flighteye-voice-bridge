@@ -131,6 +131,11 @@ impl VoiceTracker {
     }
 
     pub fn handle_event(&mut self, evt: &str, data: &Value) -> Option<BridgeEvent> {
+        if let Some(evt_channel_id) = data.get("channel_id").and_then(Value::as_str) {
+            if self.channel_id.as_deref() != Some(evt_channel_id) {
+                return None;
+            }
+        }
         match evt {
             "VOICE_STATE_CREATE" | "VOICE_STATE_UPDATE" => {
                 let prev_speaking = data
@@ -263,10 +268,9 @@ pub fn format_presence_activity(p: &PresenceState) -> (String, String) {
             None => format!("ScopeEye Bridge · {pos}"),
         };
         let count = p.fir_aircraft_count;
-        let noun = if count == 1 { "aircraft" } else { "aircraft" };
         let state = match p.fir.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(fir) => format!("{count} {noun} in {fir} FIR"),
-            None => format!("{count} {noun} in sector"),
+            Some(fir) => format!("{count} aircraft in {fir} FIR"),
+            None => format!("{count} aircraft in sector"),
         };
         return (details, state);
     }

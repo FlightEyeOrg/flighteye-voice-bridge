@@ -14,11 +14,12 @@ use bridge_ws::{run_bridge_server, SharedState, WorkerCommand};
 use config::{generate_pairing_code, load_config, save_config};
 use rpc_events::{BridgeEvent, PresenceState};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use system::{
-    auto_start_label, desktop_shortcut_exists, is_auto_start_enabled, send_startup_notification,
-    set_auto_start, set_desktop_shortcut, should_skip_splash, sync_auto_start_if_enabled,
-    APP_ICON_PNG_BYTES,
+    auto_start_label, desktop_shortcut_exists, is_auto_start_enabled, send_notification,
+    send_startup_notification, set_auto_start, set_desktop_shortcut, should_skip_splash,
+    sync_auto_start_if_enabled, APP_ICON_PNG_BYTES, NOTIFICATION_TITLE,
 };
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause};
@@ -28,7 +29,7 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use worker::{run_worker, TrayState};
@@ -692,24 +693,72 @@ fn escape_html(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+const MAX_UI_CONNS: usize = 16;
+const MAX_UI_HEADER_BYTES: usize = 8192;
+const UI_SECURITY_HEADERS: &str = "X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
+
+fn read_http_headers(stream: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_UI_HEADER_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_byte_range(header_val: &str, total: usize) -> Option<(usize, usize)> {
+    let range = header_val.trim();
+    if range.is_empty() || range.contains(',') || total == 0 {
+        return None;
+    }
+    let (s_str, e_str) = range.split_once('-')?;
+    let s_trim = s_str.trim();
+    let e_trim = e_str.trim();
+    if s_trim.is_empty() {
+        return None;
+    }
+    let start = s_trim.parse::<usize>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e_trim.is_empty() {
+        total - 1
+    } else {
+        e_trim.parse::<usize>().ok()?.min(total - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
 fn handle_ui_connection(
     mut stream: std::net::TcpStream,
     update_state: Arc<RwLock<Option<updater::UpdateInfo>>>,
     cfg: Arc<RwLock<config::AppConfig>>,
 ) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::time::Duration;
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut req_buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut req_buf) else {
+    let Some(req) = read_http_headers(&mut stream) else {
         return;
     };
-    if n == 0 {
-        return;
-    }
-    let req = String::from_utf8_lossy(&req_buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -717,40 +766,45 @@ fn handle_ui_connection(
     let path = parts.next().unwrap_or("/");
     if path.starts_with("/banner.mp4") {
         let total = SPLASH_MP4.len();
-        let mut start = 0usize;
-        let mut end = total.saturating_sub(1);
-        let mut is_partial = false;
+        let mut range_header: Option<&str> = None;
         for line in req.lines() {
-            if let Some(rest) = line
-                .strip_prefix("Range: bytes=")
-                .or_else(|| line.strip_prefix("range: bytes="))
-            {
-                let range = rest.trim();
-                if let Some((s_str, e_str)) = range.split_once('-') {
-                    if let Ok(s) = s_str.trim().parse::<usize>() {
-                        start = s.min(total.saturating_sub(1));
-                        is_partial = true;
-                    }
-                    if let Ok(e) = e_str.trim().parse::<usize>() {
-                        end = e.min(total.saturating_sub(1));
-                    }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("range") {
+                    range_header = Some(v.trim());
+                    break;
                 }
             }
         }
-        if start > end {
-            start = 0;
-            end = total.saturating_sub(1);
-            is_partial = false;
-        }
+        let (start, end, is_partial) = if let Some(raw_range) = range_header {
+            let Some(rest) = raw_range.strip_prefix("bytes=") else {
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n{UI_SECURITY_HEADERS}Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                return;
+            };
+            let Some((s, e)) = parse_byte_range(rest, total) else {
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n{UI_SECURITY_HEADERS}Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                return;
+            };
+            (s, e, true)
+        } else {
+            (0, total.saturating_sub(1), false)
+        };
         let slice = &SPLASH_MP4[start..=end];
         let header = if is_partial {
             format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\n{UI_SECURITY_HEADERS}Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 slice.len()
             )
         } else {
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n{UI_SECURITY_HEADERS}Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 slice.len()
             )
         };
@@ -760,7 +814,7 @@ fn handle_ui_connection(
         }
     } else if path.starts_with("/icon.png") {
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n{UI_SECURITY_HEADERS}Content-Type: image/png\r\nCache-Control: max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             APP_ICON_PNG_BYTES.len()
         );
         let _ = stream.write_all(header.as_bytes());
@@ -782,7 +836,7 @@ fn handle_ui_connection(
             .replace("__AUTO_UPDATE__", if auto_update { "true" } else { "false" });
         let body = html.as_bytes();
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n{UI_SECURITY_HEADERS}Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = stream.write_all(header.as_bytes());
@@ -826,7 +880,7 @@ fn handle_ui_connection(
             .replace("__INITIAL_STATUS__", initial_status);
         let body = html.as_bytes();
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n{UI_SECURITY_HEADERS}Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = stream.write_all(header.as_bytes());
@@ -836,7 +890,7 @@ fn handle_ui_connection(
     } else {
         let body = SPLASH_HTML.as_bytes();
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n{UI_SECURITY_HEADERS}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = stream.write_all(header.as_bytes());
@@ -850,19 +904,33 @@ fn handle_ui_connection(
 fn start_local_ui_server(
     update_state: Arc<RwLock<Option<updater::UpdateInfo>>>,
     cfg: Arc<RwLock<config::AppConfig>>,
-) -> Option<String> {
+) -> Option<(String, u16)> {
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let prev = active.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_UI_CONNS {
+                active.fetch_sub(1, Ordering::SeqCst);
+                drop(stream);
+                continue;
+            }
             let us = update_state.clone();
             let c = cfg.clone();
-            std::thread::spawn(move || handle_ui_connection(stream, us, c));
+            let active_c = active.clone();
+            let spawned = std::thread::Builder::new().spawn(move || {
+                handle_ui_connection(stream, us, c);
+                active_c.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     });
-    Some(format!("http://127.0.0.1:{port}"))
+    Some((format!("http://127.0.0.1:{port}"), port))
 }
 
 enum AppEvent {
@@ -994,11 +1062,20 @@ fn build_centered_window(
 fn build_popup_webview(
     win: &Window,
     url: &str,
+    ui_port: u16,
     bg_color: (u8, u8, u8, u8),
     proxy: EventLoopProxy<AppEvent>,
 ) -> Option<WebView> {
     WebViewBuilder::new()
         .with_background_color(bg_color)
+        .with_navigation_handler(move |target| {
+            let Ok(parsed) = url::Url::parse(&target) else {
+                return false;
+            };
+            parsed.scheme() == "http"
+                && parsed.host_str() == Some("127.0.0.1")
+                && parsed.port() == Some(ui_port)
+        })
         .with_ipc_handler(move |req| {
             let body = req.body().trim();
             if body == "preload_setup" {
@@ -1154,17 +1231,19 @@ fn make_status_icon(state: TrayState) -> Icon {
 fn acquire_single_instance_lock() -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    };
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
-    let name: Vec<u16> = OsStr::new("Global\\FlightEyeVoiceBridgeSingleInstance")
+    let name: Vec<u16> = OsStr::new("Local\\FlightEyeVoiceBridgeSingleInstance")
         .encode_wide()
         .chain(Some(0))
         .collect();
     unsafe {
         let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if handle.is_null() {
-            return true;
+            return GetLastError() != ERROR_ACCESS_DENIED;
         }
         GetLastError() != ERROR_ALREADY_EXISTS
     }
@@ -1173,6 +1252,7 @@ fn acquire_single_instance_lock() -> bool {
 #[cfg(unix)]
 fn acquire_single_instance_lock() -> bool {
     use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
     let lock_path = config::config_path()
@@ -1188,9 +1268,11 @@ fn acquire_single_instance_lock() -> bool {
         .create(true)
         .read(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(lock_path)
     else {
-        return true;
+        return false;
     };
 
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -1344,13 +1426,17 @@ fn main() {
         ..PresenceState::default()
     };
 
+    let (pairing_gen_tx, _) = watch::channel::<u64>(0);
+    let update_notify = Arc::new(Notify::new());
     let shared = SharedState {
         pairing_code: Arc::new(RwLock::new(initial_code.clone())),
+        pairing_gen_tx,
         last_status: Arc::new(RwLock::new(initial_status)),
         last_snapshot: Arc::new(RwLock::new(initial_snap)),
         last_voice_settings: Arc::new(RwLock::new(initial_settings)),
         last_presence: Arc::new(RwLock::new(initial_presence)),
         update_required: Arc::new(RwLock::new(None)),
+        update_notify,
     };
 
     let (event_tx, _) = broadcast::channel::<BridgeEvent>(128);
@@ -1396,6 +1482,7 @@ fn main() {
     let update_proxy = event_loop.create_proxy();
     let shared_updater = shared.clone();
     let cmd_tx_updater = cmd_tx.clone();
+    let event_tx_updater = event_tx.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1408,6 +1495,13 @@ fn main() {
                     updater::check_for_updates(&http).await
                 {
                     *shared_updater.update_required.write().unwrap() = Some(info.clone());
+                    let _ = event_tx_updater.send(BridgeEvent::UpdateRequired {
+                        current_version: info.current_version.clone(),
+                        latest_version: info.latest_version.clone(),
+                        latest_sha: info.latest_sha.clone(),
+                        release_url: info.release_url.clone(),
+                    });
+                    shared_updater.update_notify.notify_waiters();
                     let _ = cmd_tx_updater.try_send(WorkerCommand::UpdateRequired);
                     let _ = update_proxy.send_event(AppEvent::UpdateAvailable(info));
                     break;
@@ -1432,7 +1526,10 @@ fn main() {
         });
     });
 
-    let ui_base_url = start_local_ui_server(shared.update_required.clone(), cfg.clone());
+    let ui_server = start_local_ui_server(shared.update_required.clone(), cfg.clone());
+    let ui_base_url = ui_server.as_ref().map(|(base, _)| base.clone());
+    let ui_port = ui_server.as_ref().map(|(_, port)| *port).unwrap_or(0);
+    let event_tx_manual_upd = event_tx.clone();
     let mut ui_initialized = false;
     let mut startup_notification_sent = false;
     let mut pending_tray_state = TrayState::NeedsSetup;
@@ -1481,7 +1578,7 @@ fn main() {
                     .zip(ui_base_url.as_deref())
                     .and_then(|(win, base)| {
                         let url = format!("{base}/index.html");
-                        build_popup_webview(win, &url, (249, 189, 34, 255), app_proxy.clone())
+                        build_popup_webview(win, &url, ui_port, (249, 189, 34, 255), app_proxy.clone())
                     });
                 let splash_watchdog_proxy = app_proxy.clone();
                 std::thread::spawn(move || {
@@ -1535,6 +1632,7 @@ fn main() {
                     } else if menu_evt.id == ui.reset_code_item.id() {
                         let new_code = generate_pairing_code();
                         *shared.pairing_code.write().unwrap() = new_code.clone();
+                        shared.pairing_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
                         {
                             let mut c = cfg.write().unwrap();
                             c.pairing_code = new_code.clone();
@@ -1566,6 +1664,7 @@ fn main() {
                         let proxy_chk = app_proxy.clone();
                         let shared_chk = shared.clone();
                         let cmd_chk = cmd_tx.clone();
+                        let evt_chk = event_tx_manual_upd.clone();
                         std::thread::spawn(move || {
                             let rt = tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
@@ -1573,12 +1672,31 @@ fn main() {
                                 .expect("manual update check runtime");
                             rt.block_on(async move {
                                 let http = updater::build_http_client(15);
-                                if let Ok(updater::UpdateCheckOutcome::UpdateAvailable(info)) =
-                                    updater::check_for_updates(&http).await
-                                {
-                                    *shared_chk.update_required.write().unwrap() = Some(info.clone());
-                                    let _ = cmd_chk.try_send(WorkerCommand::UpdateRequired);
-                                    let _ = proxy_chk.send_event(AppEvent::UpdateAvailable(info));
+                                match updater::check_for_updates(&http).await {
+                                    Ok(updater::UpdateCheckOutcome::UpdateAvailable(info)) => {
+                                        *shared_chk.update_required.write().unwrap() = Some(info.clone());
+                                        let _ = evt_chk.send(BridgeEvent::UpdateRequired {
+                                            current_version: info.current_version.clone(),
+                                            latest_version: info.latest_version.clone(),
+                                            latest_sha: info.latest_sha.clone(),
+                                            release_url: info.release_url.clone(),
+                                        });
+                                        shared_chk.update_notify.notify_waiters();
+                                        let _ = cmd_chk.try_send(WorkerCommand::UpdateRequired);
+                                        let _ = proxy_chk.send_event(AppEvent::UpdateAvailable(info));
+                                    }
+                                    Ok(updater::UpdateCheckOutcome::UpToDate) => {
+                                        send_notification(
+                                            NOTIFICATION_TITLE,
+                                            &format!("You're up to date (v{}).", updater::CURRENT_VERSION),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        send_notification(
+                                            NOTIFICATION_TITLE,
+                                            &format!("Update check failed: {err}"),
+                                        );
+                                    }
                                 }
                             });
                         });
@@ -1602,6 +1720,10 @@ fn main() {
                 }
                 AppEvent::SplashDone => {
                     if splash_window.is_none() && splash_webview.is_none() {
+                        return;
+                    }
+                    if shared.update_required.read().unwrap().is_some() {
+                        hide_and_drop_window(&mut splash_webview, &mut splash_window);
                         return;
                     }
                     let completed = cfg.read().unwrap().startup_prompt_completed;
@@ -1631,6 +1753,11 @@ fn main() {
                     show_immediately,
                 } => {
                     prefs_requested = false;
+                    if shared.update_required.read().unwrap().is_some() {
+                        show_setup_when_ready = false;
+                        hide_and_drop_window(&mut splash_webview, &mut splash_window);
+                        return;
+                    }
                     let Some(base) = ui_base_url.as_deref() else {
                         show_setup_when_ready = false;
                         hide_and_drop_window(&mut splash_webview, &mut splash_window);
@@ -1656,7 +1783,7 @@ fn main() {
                             false,
                         );
                         setup_webview = setup_window.as_ref().and_then(|win| {
-                            build_popup_webview(win, &url, (9, 9, 11, 255), app_proxy.clone())
+                            build_popup_webview(win, &url, ui_port, (9, 9, 11, 255), app_proxy.clone())
                         });
                     }
                     if setup_window.is_none() {
@@ -1670,6 +1797,11 @@ fn main() {
                 }
                 AppEvent::SetupReady => {
                     if setup_window.is_none() {
+                        return;
+                    }
+                    if shared.update_required.read().unwrap().is_some() {
+                        show_setup_when_ready = false;
+                        hide_and_drop_window(&mut setup_webview, &mut setup_window);
                         return;
                     }
                     setup_ready = true;
@@ -1787,35 +1919,50 @@ fn main() {
                                 false,
                             );
                             update_webview = update_window.as_ref().and_then(|win| {
-                                build_popup_webview(win, &url, (9, 9, 11, 255), app_proxy.clone())
+                                build_popup_webview(win, &url, ui_port, (9, 9, 11, 255), app_proxy.clone())
                             });
                         }
                     }
                     if auto_update && !update_in_progress {
                         update_in_progress = true;
                         let proxy_dl = app_proxy.clone();
-                        std::thread::spawn(move || {
-                            let rt = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .expect("auto update download runtime");
-                            let result = rt.block_on(async move {
-                                let http = updater::build_http_client(120);
-                                let bytes = updater::download_update_bytes(&http, &info).await?;
-                                updater::apply_update_and_prepare_restart(&bytes, &info)
+                        let spawned = std::thread::Builder::new().spawn(move || {
+                            let res = std::panic::catch_unwind(|| {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|e| format!("Updater runtime error: {e}"))?;
+                                rt.block_on(async move {
+                                    let http = updater::build_http_client(120);
+                                    let bytes = updater::download_update_bytes(&http, &info).await?;
+                                    updater::apply_update_and_prepare_restart(&bytes, &info)
+                                })
                             });
-                            match result {
-                                Ok(()) => {
+                            match res {
+                                Ok(Ok(())) => {
                                     let _ = proxy_dl.send_event(AppEvent::UpdateReadyToRestart);
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
                                         message: err,
                                         is_error: true,
                                     });
                                 }
+                                Err(_) => {
+                                    let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
+                                        message: "Update worker encountered an unexpected error.".to_string(),
+                                        is_error: true,
+                                    });
+                                }
                             }
                         });
+                        if spawned.is_err() {
+                            update_in_progress = false;
+                            let _ = app_proxy.send_event(AppEvent::UpdateStatus {
+                                message: "Failed to start update worker.".to_string(),
+                                is_error: true,
+                            });
+                        }
                     }
                 }
                 AppEvent::SetAutoUpdate(enabled) => {
@@ -1837,28 +1984,43 @@ fn main() {
                     };
                     update_in_progress = true;
                     let proxy_dl = app_proxy.clone();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("update download runtime");
-                        let result = rt.block_on(async move {
-                            let http = updater::build_http_client(120);
-                            let bytes = updater::download_update_bytes(&http, &info).await?;
-                            updater::apply_update_and_prepare_restart(&bytes, &info)
+                    let spawned = std::thread::Builder::new().spawn(move || {
+                        let res = std::panic::catch_unwind(|| {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| format!("Updater runtime error: {e}"))?;
+                            rt.block_on(async move {
+                                let http = updater::build_http_client(120);
+                                let bytes = updater::download_update_bytes(&http, &info).await?;
+                                updater::apply_update_and_prepare_restart(&bytes, &info)
+                            })
                         });
-                        match result {
-                            Ok(()) => {
+                        match res {
+                            Ok(Ok(())) => {
                                 let _ = proxy_dl.send_event(AppEvent::UpdateReadyToRestart);
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
                                     message: err,
                                     is_error: true,
                                 });
                             }
+                            Err(_) => {
+                                let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
+                                    message: "Update worker encountered an unexpected error.".to_string(),
+                                    is_error: true,
+                                });
+                            }
                         }
                     });
+                    if spawned.is_err() {
+                        update_in_progress = false;
+                        let _ = app_proxy.send_event(AppEvent::UpdateStatus {
+                            message: "Failed to start update worker.".to_string(),
+                            is_error: true,
+                        });
+                    }
                 }
                 AppEvent::UpdateStatus { message, is_error } => {
                     if is_error {
@@ -1883,6 +2045,7 @@ fn main() {
                         .unwrap()
                         .as_ref()
                         .map(|i| i.release_url.clone())
+                        .filter(|u| updater::is_allowed_release_url(u))
                         .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_string());
                     std::thread::spawn(move || {
                         let _ = open::that(url);

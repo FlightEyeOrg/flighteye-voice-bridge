@@ -149,6 +149,41 @@ fn update_shared_presence(shared: &SharedState, mut next: PresenceState) -> (Pre
     (next, changed_any)
 }
 
+fn apply_configure_cmd(
+    cfg: &Arc<RwLock<AppConfig>>,
+    client_id: String,
+    client_secret: Option<String>,
+    redirect_uri: Option<String>,
+) -> (bool, Option<String>) {
+    let prev_id = {
+        let mut c = cfg.write().unwrap();
+        let prev = c.client_id.clone();
+        c.client_id = Some(client_id.clone());
+        if let Some(uri) = redirect_uri
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            c.redirect_uri = uri;
+        }
+        let _ = save_config(&c);
+        prev
+    };
+    let id_changed = prev_id.as_deref() != Some(client_id.as_str());
+    let cleaned_secret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let secret_err = if let Some(secret) = cleaned_secret {
+        save_client_secret(Some(secret)).err()
+    } else if id_changed {
+        save_client_secret(None).err()
+    } else {
+        None
+    };
+    clear_tokens();
+    (id_changed, secret_err)
+}
+
 async fn push_activity(stream: &mut IpcStream, presence: &PresenceState) {
     let (_nonce, payload) = cmd_set_activity(presence);
     let _ = write_frame(stream, OP_FRAME, &payload).await;
@@ -169,6 +204,7 @@ pub async fn run_worker(
     let mut tracker = VoiceTracker::default();
     let mut backoff_secs = 1u64;
     let mut auto_authorize = true;
+    let mut pending_storage_error: Option<String> = None;
 
     loop {
         let pending_update = shared.update_required.read().unwrap().clone();
@@ -229,48 +265,46 @@ pub async fn run_worker(
                 true,
                 false,
                 &tracker,
-                None,
+                pending_storage_error.take(),
             );
-            match cmd_rx.recv().await {
-                Some(WorkerCommand::Configure {
-                    client_id,
-                    client_secret,
-                    redirect_uri,
-                }) => {
-                    {
-                        let mut c = cfg.write().unwrap();
-                        c.client_id = Some(client_id);
-                        if let Some(uri) = redirect_uri.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-                            c.redirect_uri = uri;
+            tokio::select! {
+                _ = shared.update_notify.notified() => {
+                    continue;
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(WorkerCommand::Configure {
+                            client_id,
+                            client_secret,
+                            redirect_uri,
+                        }) => {
+                            let (_, secret_err) = apply_configure_cmd(&cfg, client_id, client_secret, redirect_uri);
+                            pending_storage_error = secret_err;
+                            auto_authorize = true;
+                            backoff_secs = 1;
                         }
-                        let _ = save_config(&c);
+                        Some(WorkerCommand::ResetCredentials) => {
+                            let mut c = cfg.write().unwrap();
+                            c.client_id = None;
+                            let _ = save_config(&c);
+                            clear_all_credentials();
+                            pending_storage_error = None;
+                            auto_authorize = false;
+                        }
+                        Some(WorkerCommand::Authorize) => {
+                            auto_authorize = true;
+                        }
+                        Some(WorkerCommand::Disconnect) => {
+                            auto_authorize = false;
+                        }
+                        Some(WorkerCommand::SetVoiceSettings { .. }) => {}
+                        Some(WorkerCommand::SetPresence(p)) => {
+                            let _ = update_shared_presence(&shared, p);
+                        }
+                        Some(WorkerCommand::UpdateRequired) => {}
+                        None => return,
                     }
-                    if let Some(secret) = client_secret {
-                        let _ = save_client_secret(Some(&secret));
-                    }
-                    clear_tokens();
-                    auto_authorize = true;
-                    backoff_secs = 1;
                 }
-                Some(WorkerCommand::ResetCredentials) => {
-                    let mut c = cfg.write().unwrap();
-                    c.client_id = None;
-                    let _ = save_config(&c);
-                    clear_all_credentials();
-                    auto_authorize = false;
-                }
-                Some(WorkerCommand::Authorize) => {
-                    auto_authorize = true;
-                }
-                Some(WorkerCommand::Disconnect) => {
-                    auto_authorize = false;
-                }
-                Some(WorkerCommand::SetVoiceSettings { .. }) => {}
-                Some(WorkerCommand::SetPresence(p)) => {
-                    let _ = update_shared_presence(&shared, p);
-                }
-                Some(WorkerCommand::UpdateRequired) => {}
-                None => return,
             }
             continue;
         };
@@ -289,11 +323,18 @@ pub async fn run_worker(
                     false,
                     false,
                     &tracker,
-                    Some(format!("Discord Desktop not detected ({e})")),
+                    pending_storage_error.take().or_else(|| Some(format!("Discord Desktop not detected ({e})"))),
                 );
                 tokio::select! {
+                    _ = shared.update_notify.notified() => {
+                        continue;
+                    }
                     cmd = cmd_rx.recv() => {
-                        if handle_offline_cmd(cmd, &cfg, &shared, &mut auto_authorize) {
+                        let (reset_backoff, secret_err) = handle_offline_cmd(cmd, &cfg, &shared, &mut auto_authorize);
+                        if secret_err.is_some() {
+                            pending_storage_error = secret_err;
+                        }
+                        if reset_backoff {
                             backoff_secs = 1;
                         }
                     }
@@ -321,8 +362,15 @@ pub async fn run_worker(
                 Some(format!("Handshake failed: {e}")),
             );
             tokio::select! {
+                _ = shared.update_notify.notified() => {
+                    continue;
+                }
                 cmd = cmd_rx.recv() => {
-                    if handle_offline_cmd(cmd, &cfg, &shared, &mut auto_authorize) {
+                    let (reset_backoff, secret_err) = handle_offline_cmd(cmd, &cfg, &shared, &mut auto_authorize);
+                    if secret_err.is_some() {
+                        pending_storage_error = secret_err;
+                    }
+                    if reset_backoff {
                         backoff_secs = 1;
                     }
                 }
@@ -341,7 +389,7 @@ pub async fn run_worker(
         let mut client_secret = load_client_secret();
         let mut needs_client_secret = false;
         let mut active_token: Option<String> = None;
-        let mut last_error: Option<String> = None;
+        let mut last_error: Option<String> = pending_storage_error.take();
 
         if let Some(stored) = load_tokens().filter(|t| t.client_id == client_id) {
             if stored.expires_at > now_unix() + 30 {
@@ -349,11 +397,18 @@ pub async fn run_worker(
             } else if let Some(rt) = stored.refresh_token {
                 match refresh_tokens(&http, &client_id, client_secret.as_deref(), &rt).await {
                     Ok(fresh) => {
-                        let _ = save_tokens(&fresh);
+                        if let Err(e) = save_tokens(&fresh) {
+                            last_error = Some(e);
+                        }
                         active_token = Some(fresh.access_token);
                     }
-                    Err(_) => {
-                        clear_tokens();
+                    Err(err) => {
+                        if err.is_fatal {
+                            clear_tokens();
+                        } else {
+                            last_error = Some(err.message);
+                            auto_authorize = false;
+                        }
                     }
                 }
             }
@@ -365,7 +420,6 @@ pub async fn run_worker(
         while active_token.is_none() && !pipe_broken && !reconfig_needed {
             if auto_authorize {
                 auto_authorize = false;
-                last_error = None;
                 let pkce = generate_pkce();
                 let (nonce, auth_cmd) = build_authorize_command(&client_id, &pkce.challenge);
                 if let Err(e) = write_frame(&mut stream, OP_FRAME, &auth_cmd).await {
@@ -401,13 +455,12 @@ pub async fn run_worker(
                         .await
                         {
                             Ok(tokens) => {
-                                let _ = save_tokens(&tokens);
+                                last_error = save_tokens(&tokens).err();
                                 active_token = Some(tokens.access_token);
-                                last_error = None;
                                 break;
                             }
                             Err(e) => {
-                                let low = e.to_lowercase();
+                                let low = e.message.to_lowercase();
                                 if low.contains("client_secret") || low.contains("invalid_client") {
                                     needs_client_secret = true;
                                 }
@@ -423,21 +476,20 @@ pub async fn run_worker(
                                     .await
                                     {
                                         Ok(tokens) => {
-                                            let _ = save_tokens(&tokens);
+                                            last_error = save_tokens(&tokens).err();
                                             active_token = Some(tokens.access_token);
-                                            last_error = None;
                                             break;
                                         }
                                         Err(e2) => {
-                                            let low2 = e2.to_lowercase();
+                                            let low2 = e2.message.to_lowercase();
                                             if low2.contains("client_secret") || low2.contains("invalid_client") {
                                                 needs_client_secret = true;
                                             }
-                                            last_error = Some(e2);
+                                            last_error = Some(e2.message);
                                         }
                                     }
                                 } else {
-                                    last_error = Some(e);
+                                    last_error = Some(e.message);
                                 }
                             }
                         }
@@ -471,6 +523,10 @@ pub async fn run_worker(
 
             loop {
                 tokio::select! {
+                    _ = shared.update_notify.notified() => {
+                        reconfig_needed = true;
+                        break;
+                    }
                     frame = read_frame(&mut stream) => {
                         match frame {
                             Ok((OP_CLOSE, _)) | Err(_) => {
@@ -491,22 +547,14 @@ pub async fn run_worker(
                                 break;
                             }
                             Some(WorkerCommand::Configure { client_id: new_id, client_secret: new_secret, redirect_uri: new_uri }) => {
-                                let same_id = new_id == client_id;
-                                {
-                                    let mut c = cfg.write().unwrap();
-                                    c.client_id = Some(new_id);
-                                    if let Some(uri) = new_uri.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-                                        c.redirect_uri = uri;
-                                    }
-                                    let _ = save_config(&c);
-                                }
-                                if let Some(secret) = new_secret {
-                                    let _ = save_client_secret(Some(&secret));
+                                let (id_changed, secret_err) = apply_configure_cmd(&cfg, new_id, new_secret, new_uri);
+                                if secret_err.is_some() {
+                                    pending_storage_error = secret_err.clone();
+                                    last_error = secret_err;
                                 }
                                 client_secret = load_client_secret();
-                                clear_tokens();
                                 auto_authorize = true;
-                                if !same_id {
+                                if id_changed {
                                     reconfig_needed = true;
                                 }
                                 break;
@@ -632,13 +680,16 @@ pub async fn run_worker(
             false,
             false,
             &tracker,
-            None,
+            last_error.take(),
         );
 
         let mut pending_channel_nonce: Option<String> = None;
 
         loop {
             tokio::select! {
+                _ = shared.update_notify.notified() => {
+                    break;
+                }
                 frame = read_frame(&mut stream) => {
                     match frame {
                         Ok((OP_CLOSE, _)) | Err(_) => break,
@@ -655,6 +706,9 @@ pub async fn run_worker(
                                 }
                             } else if nonce.is_some() && nonce == pending_channel_nonce.as_deref() {
                                 pending_channel_nonce = None;
+                                if evt == Some("ERROR") {
+                                    continue;
+                                }
                                 let data = msg.get("data").unwrap_or(&Value::Null);
                                 let (prev_id, next_id, snap) = tracker.apply_selected_channel(data);
                                 if let Some(old_id) = prev_id.as_deref() {
@@ -697,18 +751,8 @@ pub async fn run_worker(
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(WorkerCommand::Configure { client_id, client_secret, redirect_uri }) => {
-                            {
-                                let mut c = cfg.write().unwrap();
-                                c.client_id = Some(client_id);
-                                if let Some(uri) = redirect_uri.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-                                    c.redirect_uri = uri;
-                                }
-                                let _ = save_config(&c);
-                            }
-                            if let Some(secret) = client_secret {
-                                let _ = save_client_secret(Some(&secret));
-                            }
-                            clear_tokens();
+                            let (_, secret_err) = apply_configure_cmd(&cfg, client_id, client_secret, redirect_uri);
+                            pending_storage_error = secret_err;
                             auto_authorize = true;
                             break;
                         }
@@ -759,27 +803,16 @@ fn handle_offline_cmd(
     cfg: &Arc<RwLock<AppConfig>>,
     shared: &SharedState,
     auto_authorize: &mut bool,
-) -> bool {
+) -> (bool, Option<String>) {
     match cmd {
         Some(WorkerCommand::Configure {
             client_id,
             client_secret,
             redirect_uri,
         }) => {
-            {
-                let mut c = cfg.write().unwrap();
-                c.client_id = Some(client_id);
-                if let Some(uri) = redirect_uri.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
-                    c.redirect_uri = uri;
-                }
-                let _ = save_config(&c);
-            }
-            if let Some(secret) = client_secret {
-                let _ = save_client_secret(Some(&secret));
-            }
-            clear_tokens();
+            let (_, secret_err) = apply_configure_cmd(cfg, client_id, client_secret, redirect_uri);
             *auto_authorize = true;
-            true
+            (true, secret_err)
         }
         Some(WorkerCommand::ResetCredentials) => {
             {
@@ -789,23 +822,23 @@ fn handle_offline_cmd(
             }
             clear_all_credentials();
             *auto_authorize = false;
-            true
+            (true, None)
         }
         Some(WorkerCommand::Authorize) => {
             *auto_authorize = true;
-            true
+            (true, None)
         }
-        Some(WorkerCommand::SetVoiceSettings { .. }) => false,
+        Some(WorkerCommand::SetVoiceSettings { .. }) => (false, None),
         Some(WorkerCommand::SetPresence(p)) => {
             let _ = update_shared_presence(shared, p);
-            false
+            (false, None)
         }
         Some(WorkerCommand::Disconnect) => {
             clear_tokens();
             *auto_authorize = false;
-            false
+            (false, None)
         }
-        Some(WorkerCommand::UpdateRequired) => true,
-        None => false,
+        Some(WorkerCommand::UpdateRequired) => (true, None),
+        None => (false, None),
     }
 }

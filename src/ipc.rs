@@ -87,22 +87,42 @@ pub async fn connect_discord_ipc() -> Result<IpcStream, String> {
 #[cfg(unix)]
 pub async fn connect_discord_ipc() -> Result<IpcStream, String> {
     use std::env;
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::PathBuf;
 
+    let euid = unsafe { libc::geteuid() };
     let mut roots: Vec<PathBuf> = Vec::new();
-    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+    let push_candidates = |base: PathBuf, list: &mut Vec<PathBuf>| {
+        for candidate in [
+            base.clone(),
+            base.join("app/com.discordapp.Discord"),
+            base.join("app/com.discordapp.DiscordCanary"),
+            base.join("app/com.discordapp.DiscordPTB"),
+            base.join("app/dev.vencord.Vesktop"),
+            base.join("snap.discord"),
+        ] {
+            if !list.contains(&candidate) {
+                list.push(candidate);
+            }
+        }
+    };
+
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(xdg);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid && (meta.mode() & 0o777) == 0o700 {
+                push_candidates(p, &mut roots);
+            }
+        }
+    }
+
+    for key in ["TMPDIR", "TMP", "TEMP"] {
         if let Ok(val) = env::var(key) {
             let p = PathBuf::from(val);
-            for candidate in [
-                p.clone(),
-                p.join("app/com.discordapp.Discord"),
-                p.join("app/com.discordapp.DiscordCanary"),
-                p.join("app/com.discordapp.DiscordPTB"),
-                p.join("app/dev.vencord.Vesktop"),
-                p.join("snap.discord"),
-            ] {
-                if !roots.contains(&candidate) {
-                    roots.push(candidate);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    push_candidates(p, &mut roots);
                 }
             }
         }
@@ -116,11 +136,23 @@ pub async fn connect_discord_ipc() -> Result<IpcStream, String> {
     for root in roots {
         for idx in 0..10 {
             let sock = root.join(format!("discord-ipc-{idx}"));
-            if !sock.exists() {
+            let Ok(meta) = fs::symlink_metadata(&sock) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != euid {
+                last_err = format!("{}: rejected untrusted socket", sock.display());
                 continue;
             }
             match tokio::net::UnixStream::connect(&sock).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    if let Ok(cred) = stream.peer_cred() {
+                        if cred.uid() != euid {
+                            last_err = format!("{}: unexpected peer uid", sock.display());
+                            continue;
+                        }
+                    }
+                    return Ok(stream);
+                }
                 Err(e) => {
                     last_err = format!("{}: {e}", sock.display());
                 }

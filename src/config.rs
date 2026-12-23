@@ -42,12 +42,23 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: u64,
     pub client_id: String,
+}
+
+impl std::fmt::Debug for StoredTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at", &self.expires_at)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
 }
 
 pub fn generate_pairing_code() -> String {
@@ -98,7 +109,26 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("Create config dir failed: {e}"))?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize config failed: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Write config failed: {e}"))
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Write config failed: {e}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Write config failed: {e}"))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, json).map_err(|e| format!("Write config failed: {e}"))
+    }
 }
 
 pub fn load_tokens() -> Option<StoredTokens> {

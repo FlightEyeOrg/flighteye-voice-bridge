@@ -3,6 +3,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=FLIGHTEYE_BUILD_SHA");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-changed=.git/HEAD");
 
     let sha = std::env::var("FLIGHTEYE_BUILD_SHA")
         .ok()

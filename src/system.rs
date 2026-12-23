@@ -178,11 +178,32 @@ fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
     )
 }
 
+#[cfg(windows)]
+pub fn windows_powershell_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn strip_desktop_line_breaks(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn escape_desktop_exec_arg(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
+    let clean = strip_desktop_line_breaks(value);
+    let mut out = String::with_capacity(clean.len() + 2);
     out.push('"');
-    for ch in value.chars() {
+    for ch in clean.chars() {
         match ch {
             '\\' | '"' | '$' | '`' => {
                 out.push('\\');
@@ -205,7 +226,7 @@ fn build_linux_desktop_entry(exe_path: &Path, icon_path: Option<&Path>, autostar
         exe_quoted
     };
     let icon_line = icon_path
-        .map(|p| format!("Icon={}\n", p.to_string_lossy()))
+        .map(|p| format!("Icon={}\n", strip_desktop_line_breaks(&p.to_string_lossy())))
         .unwrap_or_default();
     let autostart_line = if autostart {
         "X-GNOME-Autostart-enabled=true\n"
@@ -460,9 +481,9 @@ fn register_windows_aumid() -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn send_startup_notification() {
-    let title = NOTIFICATION_TITLE.to_string();
-    let body = startup_tray_notification_body().to_string();
+pub fn send_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
@@ -493,7 +514,7 @@ try {
     $notifier.Show($toast)
 }
 "#;
-        let _ = Command::new("powershell.exe")
+        let _ = Command::new(windows_powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
             .env("FE_NOTIF_TITLE", title)
             .env("FE_NOTIF_BODY", body)
@@ -502,6 +523,11 @@ try {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     });
+}
+
+#[cfg(windows)]
+pub fn send_startup_notification() {
+    send_notification(NOTIFICATION_TITLE, startup_tray_notification_body());
 }
 
 #[cfg(target_os = "macos")]
@@ -545,9 +571,9 @@ pub fn sync_auto_start_if_enabled(enabled: bool) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn send_startup_notification() {
-    let title = NOTIFICATION_TITLE.to_string();
-    let body = startup_tray_notification_body().to_string();
+pub fn send_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
     std::thread::spawn(move || {
         let _ = std::process::Command::new("osascript")
             .args([
@@ -558,6 +584,11 @@ pub fn send_startup_notification() {
             ])
             .output();
     });
+}
+
+#[cfg(target_os = "macos")]
+pub fn send_startup_notification() {
+    send_notification(NOTIFICATION_TITLE, startup_tray_notification_body());
 }
 
 #[cfg(target_os = "macos")]
@@ -713,9 +744,9 @@ pub fn sync_auto_start_if_enabled(enabled: bool) {
 }
 
 #[cfg(target_os = "linux")]
-pub fn send_startup_notification() {
-    let title = NOTIFICATION_TITLE.to_string();
-    let body = startup_tray_notification_body().to_string();
+pub fn send_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
     std::thread::spawn(move || {
         let mut cmd = std::process::Command::new("notify-send");
         cmd.arg(format!("--app-name={NOTIFICATION_TITLE}"))
@@ -723,8 +754,13 @@ pub fn send_startup_notification() {
         if let Some(icon) = ensure_png_icon_file() {
             cmd.arg(format!("--icon={}", icon.display()));
         }
-        let _ = cmd.arg(&title).arg(&body).output();
+        let _ = cmd.arg("--").arg(&title).arg(&body).output();
     });
+}
+
+#[cfg(target_os = "linux")]
+pub fn send_startup_notification() {
+    send_notification(NOTIFICATION_TITLE, startup_tray_notification_body());
 }
 
 #[cfg(target_os = "linux")]
@@ -800,7 +836,7 @@ fn resolve_desktop_dir() -> Option<PathBuf> {
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("powershell.exe")
+    let output = Command::new(windows_powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-Command", "[Environment]::GetFolderPath('Desktop')"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -858,7 +894,7 @@ if ($env:FE_ACTION -eq 'create') {
 "#;
 
     let action = if enabled { "create" } else { "remove" };
-    let output = Command::new("powershell.exe")
+    let output = Command::new(windows_powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("FE_ACTION", action)
         .env("FE_SHORTCUT_NAME", SHORTCUT_NAME)
@@ -887,6 +923,9 @@ pub fn is_auto_start_enabled() -> bool {
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn sync_auto_start_if_enabled(_enabled: bool) {}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn send_notification(_title: &str, _body: &str) {}
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn send_startup_notification() {}

@@ -76,6 +76,59 @@ pub fn build_authenticate_command(access_token: &str) -> (String, Value) {
     (nonce, payload)
 }
 
+#[derive(Debug, Clone)]
+pub struct AuthError {
+    pub message: String,
+    pub is_fatal: bool,
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn build_token_error(action: &str, status: reqwest::StatusCode, text: &str) -> AuthError {
+    let parsed_json = serde_json::from_str::<Value>(text).ok();
+    let code = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str)
+        .map(|s| sanitize_error_text(s, 80))
+        .filter(|s| !s.is_empty());
+    let desc = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("error_description"))
+        .and_then(Value::as_str)
+        .map(|s| sanitize_error_text(s, 200))
+        .filter(|s| !s.is_empty());
+    let is_fatal = status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::UNAUTHORIZED
+        || matches!(
+            code.as_deref(),
+            Some("invalid_grant") | Some("invalid_client")
+        );
+    let detail = match (code.as_deref(), desc.as_deref()) {
+        (Some(c), Some(d)) => format!("{c}: {d}"),
+        (Some(c), None) => c.to_string(),
+        (None, Some(d)) => d.to_string(),
+        (None, None) => "request rejected".to_string(),
+    };
+    AuthError {
+        message: format!("Discord {action} failed ({status}): {detail}"),
+        is_fatal,
+    }
+}
+
 pub async fn exchange_code(
     http: &Client,
     client_id: &str,
@@ -83,7 +136,7 @@ pub async fn exchange_code(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
-) -> Result<StoredTokens, String> {
+) -> Result<StoredTokens, AuthError> {
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", client_id),
         ("grant_type", "authorization_code"),
@@ -103,21 +156,26 @@ pub async fn exchange_code(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("Token exchange network error: {e}"))?;
+        .map_err(|e| AuthError {
+            message: format!("Token exchange network error: {e}"),
+            is_fatal: false,
+        })?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Token exchange read error: {e}"))?;
+    let text = resp.text().await.map_err(|e| AuthError {
+        message: format!("Token exchange read error: {e}"),
+        is_fatal: false,
+    })?;
     if !status.is_success() {
-        return Err(format!("Discord token exchange failed ({status}): {text}"));
+        return Err(build_token_error("token exchange", status, &text));
     }
-    let parsed: TokenResponse =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid token JSON: {e}"))?;
+    let parsed: TokenResponse = serde_json::from_str(&text).map_err(|e| AuthError {
+        message: format!("Invalid token JSON: {e}"),
+        is_fatal: false,
+    })?;
     Ok(StoredTokens {
         access_token: parsed.access_token,
         refresh_token: parsed.refresh_token,
-        expires_at: now_unix() + parsed.expires_in.saturating_sub(60),
+        expires_at: now_unix().saturating_add(parsed.expires_in.saturating_sub(60)),
         client_id: client_id.to_string(),
     })
 }
@@ -127,7 +185,7 @@ pub async fn refresh_tokens(
     client_id: &str,
     client_secret: Option<&str>,
     refresh_token: &str,
-) -> Result<StoredTokens, String> {
+) -> Result<StoredTokens, AuthError> {
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", client_id),
         ("grant_type", "refresh_token"),
@@ -142,23 +200,28 @@ pub async fn refresh_tokens(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("Token refresh network error: {e}"))?;
+        .map_err(|e| AuthError {
+            message: format!("Token refresh network error: {e}"),
+            is_fatal: false,
+        })?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Token refresh read error: {e}"))?;
+    let text = resp.text().await.map_err(|e| AuthError {
+        message: format!("Token refresh read error: {e}"),
+        is_fatal: false,
+    })?;
     if !status.is_success() {
-        return Err(format!("Discord token refresh failed ({status}): {text}"));
+        return Err(build_token_error("token refresh", status, &text));
     }
-    let parsed: TokenResponse =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid refresh JSON: {e}"))?;
+    let parsed: TokenResponse = serde_json::from_str(&text).map_err(|e| AuthError {
+        message: format!("Invalid refresh JSON: {e}"),
+        is_fatal: false,
+    })?;
     Ok(StoredTokens {
         access_token: parsed.access_token,
         refresh_token: parsed
             .refresh_token
             .or_else(|| Some(refresh_token.to_string())),
-        expires_at: now_unix() + parsed.expires_in.saturating_sub(60),
+        expires_at: now_unix().saturating_add(parsed.expires_in.saturating_sub(60)),
         client_id: client_id.to_string(),
     })
 }
