@@ -6,6 +6,7 @@ mod config;
 mod ipc;
 mod rpc_events;
 mod system;
+mod updater;
 mod worker;
 
 use arboard::Clipboard;
@@ -38,7 +39,9 @@ const DEV_PORTAL_URL: &str = "https://discord.com/developers/applications";
 const SPLASH_WIDTH: f64 = 1000.0;
 const SPLASH_HEIGHT: f64 = 250.0;
 const SETUP_WIDTH: f64 = 420.0;
-const SETUP_HEIGHT: f64 = 296.0;
+const SETUP_HEIGHT: f64 = 362.0;
+const UPDATE_WIDTH: f64 = 420.0;
+const UPDATE_HEIGHT: f64 = 336.0;
 const SPLASH_MP4: &[u8] = include_bytes!("../assets/flighteye-animated-banner.mp4");
 const SPLASH_HTML: &str = r#"<!doctype html>
 <html>
@@ -340,6 +343,13 @@ const SETUP_HTML: &str = r#"<!doctype html>
       </div>
       <div class="switch"></div>
     </div>
+    <div class="option" id="optAutoUpdate" role="switch" tabindex="0">
+      <div class="opt-copy">
+        <div class="opt-title">Always update automatically</div>
+        <div class="opt-desc">Downloads and installs required updates without prompting</div>
+      </div>
+      <div class="switch"></div>
+    </div>
     <div class="error" id="errorBox"></div>
   </div>
   <div class="footer">
@@ -351,11 +361,13 @@ const SETUP_HTML: &str = r#"<!doctype html>
   const state = {
     autoStart: __AUTO_START__,
     desktopShortcut: __DESKTOP_SHORTCUT__,
+    autoUpdate: __AUTO_UPDATE__,
     busy: false,
   };
   const shell = document.getElementById('shell');
   const optAuto = document.getElementById('optAuto');
   const optShortcut = document.getElementById('optShortcut');
+  const optAutoUpdate = document.getElementById('optAutoUpdate');
   const saveBtn = document.getElementById('saveBtn');
   const skipBtn = document.getElementById('skipBtn');
   const closeBtn = document.getElementById('closeBtn');
@@ -373,6 +385,8 @@ const SETUP_HTML: &str = r#"<!doctype html>
     optAuto.setAttribute('aria-checked', String(state.autoStart));
     optShortcut.classList.toggle('active', state.desktopShortcut);
     optShortcut.setAttribute('aria-checked', String(state.desktopShortcut));
+    optAutoUpdate.classList.toggle('active', state.autoUpdate);
+    optAutoUpdate.setAttribute('aria-checked', String(state.autoUpdate));
     saveBtn.disabled = state.busy;
     skipBtn.disabled = state.busy;
     closeBtn.disabled = state.busy;
@@ -403,6 +417,12 @@ const SETUP_HTML: &str = r#"<!doctype html>
     render();
   }
 
+  function toggleAutoUpdate() {
+    if (state.busy) return;
+    state.autoUpdate = !state.autoUpdate;
+    render();
+  }
+
   function bindToggle(el, fn) {
     el.addEventListener('click', fn);
     el.addEventListener('keydown', (e) => {
@@ -415,6 +435,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
 
   bindToggle(optAuto, toggleAuto);
   bindToggle(optShortcut, toggleShortcut);
+  bindToggle(optAutoUpdate, toggleAutoUpdate);
 
   function save() {
     if (state.busy) return;
@@ -425,6 +446,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
       type: 'save_prefs',
       autoStart: state.autoStart,
       desktopShortcut: state.desktopShortcut,
+      autoUpdate: state.autoUpdate,
     });
   }
 
@@ -445,13 +467,190 @@ const SETUP_HTML: &str = r#"<!doctype html>
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       dismiss();
-    } else if (e.key === 'Enter' && document.activeElement !== optAuto && document.activeElement !== optShortcut && document.activeElement !== skipBtn && document.activeElement !== closeBtn) {
+    } else if (e.key === 'Enter' && document.activeElement !== optAuto && document.activeElement !== optShortcut && document.activeElement !== optAutoUpdate && document.activeElement !== skipBtn && document.activeElement !== closeBtn) {
       save();
     }
   });
 
   render();
   post('setup_ready');
+</script>
+</body>
+</html>"#;
+
+const UPDATE_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #09090b;
+    color: #fafafa;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  .shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #09090b;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 18px 14px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    cursor: default;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; }
+  .logo { width: 30px; height: 30px; border-radius: 7px; display: block; flex-shrink: 0; }
+  .title { font-size: 14px; font-weight: 600; line-height: 1.2; color: #fafafa; }
+  .subtitle { font-size: 11.5px; color: #f6be00; margin-top: 2px; }
+  .body { flex: 1; padding: 14px 18px 10px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .meta {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12px;
+    color: #d4d4d8;
+    line-height: 1.45;
+  }
+  .versions { font-weight: 600; color: #fafafa; margin-bottom: 3px; }
+  .notes { font-size: 11.5px; color: #a1a1aa; max-height: 62px; overflow: hidden; white-space: pre-wrap; }
+  .option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    cursor: pointer;
+  }
+  .option.active { background: rgba(255, 255, 255, 0.075); border-color: rgba(255, 255, 255, 0.2); }
+  .opt-title { font-size: 12.5px; font-weight: 500; color: #f4f4f5; }
+  .opt-desc { font-size: 11px; color: #a1a1aa; margin-top: 2px; }
+  .switch {
+    position: relative; width: 34px; height: 19px; flex-shrink: 0;
+    border-radius: 999px; background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 13px; height: 13px; border-radius: 999px; background: #fafafa;
+    transition: transform 160ms ease;
+  }
+  .option.active .switch { background: #f6be00; border-color: #f6be00; }
+  .option.active .switch::after { transform: translateX(15px); background: #0a0a0a; }
+  .status { font-size: 11.5px; color: #a1a1aa; min-height: 16px; }
+  .status.error { color: #f87171; }
+  .footer { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px 15px; gap: 8px; }
+  .actions { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    height: 32px; padding: 0 14px; border-radius: 7px; font-size: 12.5px;
+    font-weight: 500; cursor: pointer; border: 1px solid transparent;
+  }
+  .btn:disabled { opacity: 0.55; cursor: default; }
+  .btn-ghost { background: transparent; color: #a1a1aa; padding: 0 10px; }
+  .btn-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: #fafafa; }
+  .btn-primary { background: #f6be00; color: #0a0a0a; font-weight: 600; padding: 0 16px; }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="header" id="dragHeader">
+    <div class="brand">
+      <img class="logo" src="/icon.png" alt="">
+      <div>
+        <div class="title">FlightEye Voice Bridge</div>
+        <div class="subtitle">Update required to continue</div>
+      </div>
+    </div>
+  </div>
+  <div class="body">
+    <div class="meta">
+      <div class="versions" id="verText">__CURRENT__ &rarr; __LATEST__</div>
+      <div class="notes" id="notesText">__NOTES__</div>
+    </div>
+    <div class="option" id="optAutoUpdate" role="switch" tabindex="0">
+      <div>
+        <div class="opt-title">Always update automatically</div>
+        <div class="opt-desc">Automatically installs future required updates</div>
+      </div>
+      <div class="switch"></div>
+    </div>
+    <div class="status" id="statusBox">__INITIAL_STATUS__</div>
+  </div>
+  <div class="footer">
+    <button class="btn btn-ghost" id="releaseBtn">Release page</button>
+    <div class="actions">
+      <button class="btn btn-ghost" id="quitBtn">Quit</button>
+      <button class="btn btn-primary" id="updateBtn">Update now</button>
+    </div>
+  </div>
+</div>
+<script>
+  const state = { autoUpdate: __AUTO_UPDATE__, busy: __AUTO_STARTING__ };
+  const opt = document.getElementById('optAutoUpdate');
+  const statusBox = document.getElementById('statusBox');
+  const updateBtn = document.getElementById('updateBtn');
+  const quitBtn = document.getElementById('quitBtn');
+  const releaseBtn = document.getElementById('releaseBtn');
+
+  function post(payload) {
+    try {
+      window.ipc.postMessage(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function render() {
+    opt.classList.toggle('active', state.autoUpdate);
+    opt.setAttribute('aria-checked', String(state.autoUpdate));
+    updateBtn.disabled = state.busy;
+    updateBtn.textContent = state.busy ? 'Updating...' : 'Update now';
+  }
+
+  window.__setUpdateStatus = (msg, isError) => {
+    statusBox.textContent = msg || '';
+    statusBox.classList.toggle('error', Boolean(isError));
+    if (isError) state.busy = false;
+    render();
+  };
+
+  opt.addEventListener('click', () => {
+    state.autoUpdate = !state.autoUpdate;
+    render();
+    post({ type: 'set_auto_update', autoUpdate: state.autoUpdate });
+  });
+
+  updateBtn.addEventListener('click', () => {
+    if (state.busy) return;
+    state.busy = true;
+    statusBox.classList.remove('error');
+    statusBox.textContent = 'Downloading update...';
+    render();
+    post({ type: 'start_update', autoUpdate: state.autoUpdate });
+  });
+
+  quitBtn.addEventListener('click', () => post({ type: 'quit_app' }));
+  releaseBtn.addEventListener('click', () => post({ type: 'open_release_page' }));
+  document.getElementById('dragHeader').addEventListener('mousedown', (e) => {
+    if (e.button === 0) post('drag_update');
+  });
+
+  render();
+  post('update_ui_ready');
 </script>
 </body>
 </html>"#;
@@ -465,12 +664,39 @@ enum PopupIpcMessage {
         auto_start: bool,
         #[serde(rename = "desktopShortcut")]
         desktop_shortcut: bool,
+        #[serde(default, rename = "autoUpdate")]
+        auto_update: bool,
     },
     #[serde(rename = "dismiss_prefs")]
     DismissPrefs,
+    #[serde(rename = "set_auto_update")]
+    SetAutoUpdate {
+        #[serde(rename = "autoUpdate")]
+        auto_update: bool,
+    },
+    #[serde(rename = "start_update")]
+    StartUpdate {
+        #[serde(rename = "autoUpdate")]
+        auto_update: bool,
+    },
+    #[serde(rename = "open_release_page")]
+    OpenReleasePage,
+    #[serde(rename = "quit_app")]
+    QuitApp,
 }
 
-fn handle_ui_connection(mut stream: std::net::TcpStream) {
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn handle_ui_connection(
+    mut stream: std::net::TcpStream,
+    update_state: Arc<RwLock<Option<updater::UpdateInfo>>>,
+    cfg: Arc<RwLock<config::AppConfig>>,
+) {
     use std::io::{Read, Write};
     use std::time::Duration;
 
@@ -545,13 +771,59 @@ fn handle_ui_connection(mut stream: std::net::TcpStream) {
         let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
         let auto_start = query.split('&').any(|kv| kv == "auto=1");
         let desktop_shortcut = query.split('&').any(|kv| kv == "shortcut=1");
+        let auto_update = cfg.read().unwrap().auto_update_enabled;
         let html = SETUP_HTML
             .replace("__AUTO_START_LABEL__", auto_start_label())
             .replace("__AUTO_START__", if auto_start { "true" } else { "false" })
             .replace(
                 "__DESKTOP_SHORTCUT__",
                 if desktop_shortcut { "true" } else { "false" },
-            );
+            )
+            .replace("__AUTO_UPDATE__", if auto_update { "true" } else { "false" });
+        let body = html.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        if !is_head {
+            let _ = stream.write_all(body);
+        }
+    } else if path.starts_with("/update") {
+        let auto_update = cfg.read().unwrap().auto_update_enabled;
+        let info = update_state.read().unwrap().clone();
+        let (cur, lat, notes) = match info {
+            Some(i) => {
+                let c = format!("v{} ({})", i.current_version, i.current_sha);
+                let l = match i.latest_sha.as_deref() {
+                    Some(sha) => format!("v{} ({sha})", i.latest_version),
+                    None => format!("v{}", i.latest_version),
+                };
+                let n = if i.notes.trim().is_empty() {
+                    "A newer version is required to keep using FlightEye Voice Bridge.".to_string()
+                } else {
+                    i.notes
+                };
+                (c, l, n)
+            }
+            None => (
+                format!("v{}", updater::CURRENT_VERSION),
+                "latest".to_string(),
+                "A newer version is required to keep using FlightEye Voice Bridge.".to_string(),
+            ),
+        };
+        let initial_status = if auto_update {
+            "Downloading required update..."
+        } else {
+            "Your bridge is paused until you update."
+        };
+        let html = UPDATE_HTML
+            .replace("__CURRENT__", &escape_html(&cur))
+            .replace("__LATEST__", &escape_html(&lat))
+            .replace("__NOTES__", &escape_html(&notes))
+            .replace("__AUTO_UPDATE__", if auto_update { "true" } else { "false" })
+            .replace("__AUTO_STARTING__", if auto_update { "true" } else { "false" })
+            .replace("__INITIAL_STATUS__", initial_status);
         let body = html.as_bytes();
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -575,14 +847,19 @@ fn handle_ui_connection(mut stream: std::net::TcpStream) {
     let _ = stream.flush();
 }
 
-fn start_local_ui_server() -> Option<String> {
+fn start_local_ui_server(
+    update_state: Arc<RwLock<Option<updater::UpdateInfo>>>,
+    cfg: Arc<RwLock<config::AppConfig>>,
+) -> Option<String> {
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || handle_ui_connection(stream));
+            let us = update_state.clone();
+            let c = cfg.clone();
+            std::thread::spawn(move || handle_ui_connection(stream, us, c));
         }
     });
     Some(format!("http://127.0.0.1:{port}"))
@@ -604,14 +881,27 @@ enum AppEvent {
     SavePrefs {
         auto_start: bool,
         desktop_shortcut: bool,
+        auto_update: bool,
     },
     PrefsSaved {
         auto_start: bool,
         desktop_shortcut: bool,
+        auto_update: bool,
     },
     PrefsError(String),
     DismissPrefs,
     DragPopup,
+    UpdateAvailable(updater::UpdateInfo),
+    UpdateStatus {
+        message: String,
+        is_error: bool,
+    },
+    UpdateReadyToRestart,
+    SetAutoUpdate(bool),
+    StartUpdate(bool),
+    OpenReleasePage,
+    DragUpdatePopup,
+    QuitApp,
 }
 
 #[cfg(windows)]
@@ -719,19 +1009,36 @@ fn build_popup_webview(
                 let _ = proxy.send_event(AppEvent::SetupReady);
             } else if body == "drag" {
                 let _ = proxy.send_event(AppEvent::DragPopup);
+            } else if body == "drag_update" {
+                let _ = proxy.send_event(AppEvent::DragUpdatePopup);
+            } else if body == "update_ui_ready" {
             } else if let Ok(msg) = serde_json::from_str::<PopupIpcMessage>(body) {
                 match msg {
                     PopupIpcMessage::SavePrefs {
                         auto_start,
                         desktop_shortcut,
+                        auto_update,
                     } => {
                         let _ = proxy.send_event(AppEvent::SavePrefs {
                             auto_start,
                             desktop_shortcut,
+                            auto_update,
                         });
                     }
                     PopupIpcMessage::DismissPrefs => {
                         let _ = proxy.send_event(AppEvent::DismissPrefs);
+                    }
+                    PopupIpcMessage::SetAutoUpdate { auto_update } => {
+                        let _ = proxy.send_event(AppEvent::SetAutoUpdate(auto_update));
+                    }
+                    PopupIpcMessage::StartUpdate { auto_update } => {
+                        let _ = proxy.send_event(AppEvent::StartUpdate(auto_update));
+                    }
+                    PopupIpcMessage::OpenReleasePage => {
+                        let _ = proxy.send_event(AppEvent::OpenReleasePage);
+                    }
+                    PopupIpcMessage::QuitApp => {
+                        let _ = proxy.send_event(AppEvent::QuitApp);
                     }
                 }
             }
@@ -790,6 +1097,7 @@ fn tray_status_label(st: TrayState) -> &'static str {
         TrayState::Connected => "Status: Connected to Discord",
         TrayState::NeedsSetup => "Status: Waiting for setup / auth",
         TrayState::Disconnected => "Status: Discord Desktop not detected",
+        TrayState::UpdateRequired => "Status: Update required",
     }
 }
 
@@ -816,6 +1124,7 @@ fn make_status_icon(state: TrayState) -> Icon {
         TrayState::Connected => (52u8, 211u8, 153u8),
         TrayState::NeedsSetup => (246u8, 190u8, 0u8),
         TrayState::Disconnected => (161u8, 161u8, 170u8),
+        TrayState::UpdateRequired => (248u8, 113u8, 113u8),
     };
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     let center = (size as f32 - 1.0) / 2.0;
@@ -913,6 +1222,7 @@ struct TrayUi {
     reset_creds_item: MenuItem,
     open_portal_item: MenuItem,
     open_scope_item: MenuItem,
+    check_updates_item: MenuItem,
     startup_prefs_item: MenuItem,
     quit_item: MenuItem,
 }
@@ -928,6 +1238,7 @@ impl TrayUi {
         let reset_creds_item = MenuItem::new("Reset Discord Credentials", true, None);
         let open_portal_item = MenuItem::new("Open Discord Developer Portal", true, None);
         let open_scope_item = MenuItem::new("Open ScopeEye", true, None);
+        let check_updates_item = MenuItem::new("Check for Updates", true, None);
         let startup_prefs_item = MenuItem::new("Startup & Shortcut...", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
 
@@ -944,6 +1255,7 @@ impl TrayUi {
         let _ = menu.append(&open_portal_item);
         let _ = menu.append(&open_scope_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&check_updates_item);
         let _ = menu.append(&startup_prefs_item);
         let _ = menu.append(&quit_item);
 
@@ -964,6 +1276,7 @@ impl TrayUi {
             reset_creds_item,
             open_portal_item,
             open_scope_item,
+            check_updates_item,
             startup_prefs_item,
             quit_item,
         })
@@ -1037,6 +1350,7 @@ fn main() {
         last_snapshot: Arc::new(RwLock::new(initial_snap)),
         last_voice_settings: Arc::new(RwLock::new(initial_settings)),
         last_presence: Arc::new(RwLock::new(initial_presence)),
+        update_required: Arc::new(RwLock::new(None)),
     };
 
     let (event_tx, _) = broadcast::channel::<BridgeEvent>(128);
@@ -1079,6 +1393,29 @@ fn main() {
     let proxy = event_loop.create_proxy();
     let app_proxy = event_loop.create_proxy();
     let menu_proxy = event_loop.create_proxy();
+    let update_proxy = event_loop.create_proxy();
+    let shared_updater = shared.clone();
+    let cmd_tx_updater = cmd_tx.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("updater runtime");
+        rt.block_on(async move {
+            let http = updater::build_http_client(15);
+            loop {
+                if let Ok(updater::UpdateCheckOutcome::UpdateAvailable(info)) =
+                    updater::check_for_updates(&http).await
+                {
+                    *shared_updater.update_required.write().unwrap() = Some(info.clone());
+                    let _ = cmd_tx_updater.try_send(WorkerCommand::UpdateRequired);
+                    let _ = update_proxy.send_event(AppEvent::UpdateAvailable(info));
+                    break;
+                }
+                tokio::time::sleep(updater::CHECK_INTERVAL).await;
+            }
+        });
+    });
     MenuEvent::set_event_handler(Some(move |evt| {
         let _ = menu_proxy.send_event(AppEvent::Menu(evt));
     }));
@@ -1095,7 +1432,7 @@ fn main() {
         });
     });
 
-    let ui_base_url = start_local_ui_server();
+    let ui_base_url = start_local_ui_server(shared.update_required.clone(), cfg.clone());
     let mut ui_initialized = false;
     let mut startup_notification_sent = false;
     let mut pending_tray_state = TrayState::NeedsSetup;
@@ -1104,6 +1441,9 @@ fn main() {
     let mut splash_webview: Option<WebView> = None;
     let mut setup_window: Option<Window> = None;
     let mut setup_webview: Option<WebView> = None;
+    let mut update_window: Option<Window> = None;
+    let mut update_webview: Option<WebView> = None;
+    let mut update_in_progress = false;
     let mut setup_ready = false;
     let mut show_setup_when_ready = false;
     let mut prefs_requested = false;
@@ -1203,9 +1543,17 @@ fn main() {
                         ui.code_item.set_text(format!("Pairing Code: {new_code}"));
                         copy_text(&new_code);
                     } else if menu_evt.id == ui.auth_item.id() {
-                        let _ = cmd_tx.try_send(WorkerCommand::Authorize);
+                        if shared.update_required.read().unwrap().is_some() {
+                            if let Some(win) = update_window.as_ref() {
+                                win.set_focus();
+                            }
+                        } else {
+                            let _ = cmd_tx.try_send(WorkerCommand::Authorize);
+                        }
                     } else if menu_evt.id == ui.reset_creds_item.id() {
-                        let _ = cmd_tx.try_send(WorkerCommand::ResetCredentials);
+                        if shared.update_required.read().unwrap().is_none() {
+                            let _ = cmd_tx.try_send(WorkerCommand::ResetCredentials);
+                        }
                     } else if menu_evt.id == ui.open_portal_item.id() {
                         std::thread::spawn(|| {
                             let _ = open::that(DEV_PORTAL_URL);
@@ -1213,6 +1561,26 @@ fn main() {
                     } else if menu_evt.id == ui.open_scope_item.id() {
                         std::thread::spawn(|| {
                             let _ = open::that(SCOPEYE_URL);
+                        });
+                    } else if menu_evt.id == ui.check_updates_item.id() {
+                        let proxy_chk = app_proxy.clone();
+                        let shared_chk = shared.clone();
+                        let cmd_chk = cmd_tx.clone();
+                        std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("manual update check runtime");
+                            rt.block_on(async move {
+                                let http = updater::build_http_client(15);
+                                if let Ok(updater::UpdateCheckOutcome::UpdateAvailable(info)) =
+                                    updater::check_for_updates(&http).await
+                                {
+                                    *shared_chk.update_required.write().unwrap() = Some(info.clone());
+                                    let _ = cmd_chk.try_send(WorkerCommand::UpdateRequired);
+                                    let _ = proxy_chk.send_event(AppEvent::UpdateAvailable(info));
+                                }
+                            });
                         });
                     } else if menu_evt.id == ui.startup_prefs_item.id() {
                         if let Some(win) = setup_window.as_ref() {
@@ -1318,6 +1686,7 @@ fn main() {
                 AppEvent::SavePrefs {
                     auto_start,
                     desktop_shortcut,
+                    auto_update,
                 } => {
                     let proxy_bg = app_proxy.clone();
                     std::thread::spawn(move || {
@@ -1328,6 +1697,7 @@ fn main() {
                                 let _ = proxy_bg.send_event(AppEvent::PrefsSaved {
                                     auto_start,
                                     desktop_shortcut,
+                                    auto_update,
                                 });
                             }
                             Err(err) => {
@@ -1339,11 +1709,13 @@ fn main() {
                 AppEvent::PrefsSaved {
                     auto_start,
                     desktop_shortcut,
+                    auto_update,
                 } => {
                     {
                         let mut c = cfg.write().unwrap();
                         c.auto_start_enabled = auto_start;
                         c.desktop_shortcut_enabled = desktop_shortcut;
+                        c.auto_update_enabled = auto_update;
                         c.startup_prompt_completed = true;
                         let _ = save_config(&c);
                     }
@@ -1391,6 +1763,134 @@ fn main() {
                     if let Some(win) = setup_window.as_ref() {
                         let _ = win.drag_window();
                     }
+                }
+                AppEvent::DragUpdatePopup => {
+                    if let Some(win) = update_window.as_ref() {
+                        let _ = win.drag_window();
+                    }
+                }
+                AppEvent::UpdateAvailable(info) => {
+                    hide_and_drop_window(&mut splash_webview, &mut splash_window);
+                    hide_and_drop_window(&mut setup_webview, &mut setup_window);
+                    let auto_update = cfg.read().unwrap().auto_update_enabled;
+                    if let Some(base) = ui_base_url.as_deref() {
+                        let url = format!("{base}/update");
+                        if let Some(win) = update_window.as_ref() {
+                            win.set_visible(true);
+                            win.set_focus();
+                        } else {
+                            update_window = build_centered_window(
+                                event_loop_target,
+                                UPDATE_WIDTH,
+                                UPDATE_HEIGHT,
+                                true,
+                                false,
+                            );
+                            update_webview = update_window.as_ref().and_then(|win| {
+                                build_popup_webview(win, &url, (9, 9, 11, 255), app_proxy.clone())
+                            });
+                        }
+                    }
+                    if auto_update && !update_in_progress {
+                        update_in_progress = true;
+                        let proxy_dl = app_proxy.clone();
+                        std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("auto update download runtime");
+                            let result = rt.block_on(async move {
+                                let http = updater::build_http_client(120);
+                                let bytes = updater::download_update_bytes(&http, &info).await?;
+                                updater::apply_update_and_prepare_restart(&bytes, &info)
+                            });
+                            match result {
+                                Ok(()) => {
+                                    let _ = proxy_dl.send_event(AppEvent::UpdateReadyToRestart);
+                                }
+                                Err(err) => {
+                                    let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
+                                        message: err,
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+                AppEvent::SetAutoUpdate(enabled) => {
+                    let mut c = cfg.write().unwrap();
+                    c.auto_update_enabled = enabled;
+                    let _ = save_config(&c);
+                }
+                AppEvent::StartUpdate(auto_update) => {
+                    {
+                        let mut c = cfg.write().unwrap();
+                        c.auto_update_enabled = auto_update;
+                        let _ = save_config(&c);
+                    }
+                    if update_in_progress {
+                        return;
+                    }
+                    let Some(info) = shared.update_required.read().unwrap().clone() else {
+                        return;
+                    };
+                    update_in_progress = true;
+                    let proxy_dl = app_proxy.clone();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("update download runtime");
+                        let result = rt.block_on(async move {
+                            let http = updater::build_http_client(120);
+                            let bytes = updater::download_update_bytes(&http, &info).await?;
+                            updater::apply_update_and_prepare_restart(&bytes, &info)
+                        });
+                        match result {
+                            Ok(()) => {
+                                let _ = proxy_dl.send_event(AppEvent::UpdateReadyToRestart);
+                            }
+                            Err(err) => {
+                                let _ = proxy_dl.send_event(AppEvent::UpdateStatus {
+                                    message: err,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    });
+                }
+                AppEvent::UpdateStatus { message, is_error } => {
+                    if is_error {
+                        update_in_progress = false;
+                    }
+                    if let Some(wv) = update_webview.as_ref() {
+                        if let Ok(encoded) = serde_json::to_string(&message) {
+                            let flag = if is_error { "true" } else { "false" };
+                            let script = format!("window.__setUpdateStatus && window.__setUpdateStatus({encoded}, {flag});");
+                            let _ = wv.evaluate_script(&script);
+                        }
+                    }
+                }
+                AppEvent::UpdateReadyToRestart => {
+                    hide_and_drop_window(&mut update_webview, &mut update_window);
+                    *control_flow = ControlFlow::Exit;
+                }
+                AppEvent::OpenReleasePage => {
+                    let url = shared
+                        .update_required
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|i| i.release_url.clone())
+                        .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_string());
+                    std::thread::spawn(move || {
+                        let _ = open::that(url);
+                    });
+                }
+                AppEvent::QuitApp => {
+                    hide_and_drop_window(&mut update_webview, &mut update_window);
+                    *control_flow = ControlFlow::Exit;
                 }
             }
         }

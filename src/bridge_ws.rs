@@ -1,4 +1,5 @@
 use crate::rpc_events::{BridgeEvent, PresenceState};
+use crate::updater::UpdateInfo;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -29,6 +30,7 @@ pub enum WorkerCommand {
         deaf: Option<bool>,
     },
     SetPresence(PresenceState),
+    UpdateRequired,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +79,7 @@ pub struct SharedState {
     pub last_snapshot: Arc<RwLock<BridgeEvent>>,
     pub last_voice_settings: Arc<RwLock<BridgeEvent>>,
     pub last_presence: Arc<RwLock<PresenceState>>,
+    pub update_required: Arc<RwLock<Option<UpdateInfo>>>,
 }
 
 pub fn is_origin_allowed(origin: &str) -> bool {
@@ -192,11 +195,23 @@ async fn handle_client(
     let initial_status = shared.last_status.read().unwrap().clone();
     let initial_snap = shared.last_snapshot.read().unwrap().clone();
     let initial_settings = shared.last_voice_settings.read().unwrap().clone();
+    let initial_update = shared.update_required.read().unwrap().clone();
     if let Ok(json) = serde_json::to_string(&serde_json::json!({ "type": "paired" })) {
         let _ = sink.send(Message::Text(json.into())).await;
     }
     if let Ok(json) = serde_json::to_string(&initial_status) {
         let _ = sink.send(Message::Text(json.into())).await;
+    }
+    if let Some(info) = initial_update {
+        let evt = BridgeEvent::UpdateRequired {
+            current_version: info.current_version,
+            latest_version: info.latest_version,
+            latest_sha: info.latest_sha,
+            release_url: info.release_url,
+        };
+        if let Ok(json) = serde_json::to_string(&evt) {
+            let _ = sink.send(Message::Text(json.into())).await;
+        }
     }
     if let Ok(json) = serde_json::to_string(&initial_snap) {
         let _ = sink.send(Message::Text(json.into())).await;
@@ -233,6 +248,13 @@ async fn handle_client(
                         let Ok(cmd) = serde_json::from_str::<ClientMessage>(&txt) else {
                             continue;
                         };
+                        let is_update_blocked = shared.update_required.read().unwrap().is_some();
+                        if is_update_blocked {
+                            if matches!(cmd, ClientMessage::Ping) {
+                                let _ = sink.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
+                            }
+                            continue;
+                        }
                         match cmd {
                             ClientMessage::Configure { client_id, client_secret, redirect_uri } => {
                                 let clean_id = client_id.trim().to_string();

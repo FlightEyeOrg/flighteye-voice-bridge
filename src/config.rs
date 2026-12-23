@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub desktop_shortcut_enabled: bool,
     #[serde(default)]
     pub startup_prompt_completed: bool,
+    #[serde(default)]
+    pub auto_update_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -35,6 +37,7 @@ impl Default for AppConfig {
             auto_start_enabled: false,
             desktop_shortcut_enabled: false,
             startup_prompt_completed: false,
+            auto_update_enabled: false,
         }
     }
 }
@@ -163,5 +166,6 @@ mod tests {
         assert!(!cfg.auto_start_enabled);
         assert!(!cfg.desktop_shortcut_enabled);
         assert!(!cfg.startup_prompt_completed);
+        assert!(!cfg.auto_update_enabled);
     }
 }

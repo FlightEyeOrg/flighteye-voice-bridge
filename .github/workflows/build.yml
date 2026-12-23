@@ -233,11 +233,57 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate update manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              cargo = f.read()
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          version = m.group(1) if m else "0.1.0"
+          ref = os.environ.get("GITHUB_REF", "")
+          tag = ref.split("/")[-1] if ref.startswith("refs/tags/") else "latest"
+          sha = os.environ.get("GITHUB_SHA", "")
+
+          names = [
+              "flighteye-voice-bridge.exe",
+              "flighteye-voice-bridge-windows-arm64.exe",
+              "flighteye-voice-bridge-macos-arm64.dmg",
+              "flighteye-voice-bridge-macos-x64.dmg",
+              "flighteye-voice-bridge-linux-x64.tar.gz",
+          ]
+          assets = {}
+          for name in names:
+              path = os.path.join("dist", name)
+              if os.path.exists(path):
+                  h = hashlib.sha256()
+                  with open(path, "rb") as af:
+                      for chunk in iter(lambda: af.read(65536), b""):
+                          h.update(chunk)
+                  assets[name] = {
+                      "sha256": h.hexdigest(),
+                      "url": f"https://github.com/FlightEyeOrg/flighteye-voice-bridge/releases/download/{tag}/{name}",
+                  }
+          manifest = {
+              "version": version,
+              "sha": sha,
+              "tag": tag,
+              "assets": assets,
+          }
+          with open("dist/update-manifest.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=2)
+          PY
 
       - name: Create GitHub Release (version tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -249,6 +295,7 @@ jobs:
             dist/flighteye-voice-bridge-macos-arm64.dmg
             dist/flighteye-voice-bridge-macos-x64.dmg
             dist/flighteye-voice-bridge-linux-x64.tar.gz
+            dist/update-manifest.json
           generate_release_notes: true
 
       - name: Update Latest Release (main)
@@ -264,4 +311,5 @@ jobs:
             dist/flighteye-voice-bridge-macos-arm64.dmg
             dist/flighteye-voice-bridge-macos-x64.dmg
             dist/flighteye-voice-bridge-linux-x64.tar.gz
+            dist/update-manifest.json
           make_latest: "true"

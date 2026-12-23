@@ -66,6 +66,13 @@ pub enum BridgeEvent {
         mute: bool,
         deaf: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    UpdateRequired {
+        current_version: String,
+        latest_version: String,
+        latest_sha: Option<String>,
+        release_url: String,
+    },
 }
 
 #[derive(Debug, Default)]

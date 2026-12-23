@@ -28,6 +28,7 @@ pub enum TrayState {
     Disconnected,
     NeedsSetup,
     Connected,
+    UpdateRequired,
 }
 
 fn emit_event(shared: &SharedState, tx: &broadcast::Sender<BridgeEvent>, evt: BridgeEvent) {
@@ -58,7 +59,9 @@ fn emit_status(
     tracker: &VoiceTracker,
     error: Option<String>,
 ) {
-    let next_tray = if discord_connected && authorized {
+    let next_tray = if shared.update_required.read().unwrap().is_some() {
+        TrayState::UpdateRequired
+    } else if discord_connected && authorized {
         TrayState::Connected
     } else if needs_setup || !authorized {
         TrayState::NeedsSetup
@@ -168,6 +171,47 @@ pub async fn run_worker(
     let mut auto_authorize = true;
 
     loop {
+        let pending_update = shared.update_required.read().unwrap().clone();
+        if let Some(info) = pending_update {
+            let (_, snap) = tracker.clear_channel();
+            emit_event(&shared, &event_tx, snap);
+            emit_event(
+                &shared,
+                &event_tx,
+                BridgeEvent::UpdateRequired {
+                    current_version: info.current_version.clone(),
+                    latest_version: info.latest_version.clone(),
+                    latest_sha: info.latest_sha.clone(),
+                    release_url: info.release_url.clone(),
+                },
+            );
+            let label = match info.latest_sha.as_deref() {
+                Some(sha) => format!(
+                    "Update required: v{} ({sha}). Please update FlightEye Voice Bridge to continue.",
+                    info.latest_version
+                ),
+                None => format!(
+                    "Update required: v{}. Please update FlightEye Voice Bridge to continue.",
+                    info.latest_version
+                ),
+            };
+            emit_status(
+                &shared,
+                &event_tx,
+                &tray_tx,
+                false,
+                false,
+                false,
+                false,
+                &tracker,
+                Some(label),
+            );
+            match cmd_rx.recv().await {
+                Some(_) => continue,
+                None => return,
+            }
+        }
+
         let (client_id, redirect_uri) = {
             let c = cfg.read().unwrap();
             (c.client_id.clone(), c.redirect_uri.clone())
@@ -225,6 +269,7 @@ pub async fn run_worker(
                 Some(WorkerCommand::SetPresence(p)) => {
                     let _ = update_shared_presence(&shared, p);
                 }
+                Some(WorkerCommand::UpdateRequired) => {}
                 None => return,
             }
             continue;
@@ -490,6 +535,10 @@ pub async fn run_worker(
                                     push_activity(&mut stream, &updated).await;
                                 }
                             }
+                            Some(WorkerCommand::UpdateRequired) => {
+                                reconfig_needed = true;
+                                break;
+                            }
                             None => return,
                         }
                     }
@@ -694,6 +743,9 @@ pub async fn run_worker(
                             auto_authorize = true;
                             break;
                         }
+                        Some(WorkerCommand::UpdateRequired) => {
+                            break;
+                        }
                         None => return,
                     }
                 }
@@ -753,6 +805,7 @@ fn handle_offline_cmd(
             *auto_authorize = false;
             false
         }
+        Some(WorkerCommand::UpdateRequired) => true,
         None => false,
     }
 }
