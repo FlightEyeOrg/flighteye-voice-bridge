@@ -93,10 +93,9 @@ pub async fn exchange_code(
     if !clean_redirect.is_empty() {
         form.push(("redirect_uri", clean_redirect));
     }
+    form.push(("code_verifier", verifier));
     if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
         form.push(("client_secret", secret));
-    } else {
-        form.push(("code_verifier", verifier));
     }
 
     let resp = http
